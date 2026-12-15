@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 APP_NAME = "PMSM Workbench"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_BUNDLE_ID = "com.pmsm.workbench"
 APP_AUTHOR = "fatirzainakbar-afk"
 APP_LICENSE = "Apache-2.0"
