@@ -36,7 +36,6 @@
 | **标定与验收** | 单口 Modbus 台架极性核验、霍尔 / 编码器标定与分级功能验收套件，内置页内非阻塞安全门控条与一键复制 `.h` 参数宏。 |
 | **自动化实验** | 内置全平台通用 [`exp_speed_step_response.py`](experiments/exp_speed_step_response.py) 速度阶跃响应模板；支持在界面点击 **「载入目录」** 动态挂载任意外部 `exp_*.py` 实验脚本目录并自动记忆。 |
 | **串口终端** | 独立零握手通用串口助手，支持 ASCII / HEX 收发、定时发送及通用 JustFloat / ASCII CSV 实时波形绘图。 |
-| **自动 OTA 更新** | 每次启动后台静默检测 [GitHub Releases](https://github.com/fatirzainakbar-afk/PMSM_Workbench/releases)，发现新版自动弹窗展示更新说明；点击 **「立即更新」** 一键流式下载、强制 SHA256 校验，通过电机安全停机护栏后在 macOS / Windows 双端均支持后台静默替换并自动重启至新版本（支持镜像加速前缀与自定义更新源）。 |
 
 ---
 
