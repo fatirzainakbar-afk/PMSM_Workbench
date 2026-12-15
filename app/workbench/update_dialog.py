@@ -543,7 +543,7 @@ class UpdateDialog(QDialog):
             self.setWindowTitle(f"关于与更新 — {ap.APP_NAME}")
             self._status_tone = "ok"
             self._apply_status_tone_style(t)
-            self.lbl_status.setText(f"当前已是最新版本（v{res.current_version}，远端最新 v{res.latest_version}）。")
+            self.lbl_status.setText("当前已是最新版本")
             self.lbl_meta.setText(f"平台标识: {ota.current_platform_key()}")
             self.lbl_notes_hdr.setVisible(False)
             self.txt_notes.setVisible(False)
@@ -654,8 +654,9 @@ class UpdateDialog(QDialog):
             self.pb_dl.setRange(0, 100)
             self.pb_dl.setValue(100)
             self.lbl_dl_info.setText(f"✓ 下载完成并通过 SHA256 完整性校验：{self._downloaded_path.name}")
-            # 正式安装版：点击「立即更新」后下载校验通过即一键自动衔接安全停机与安装程序
+            # 正式安装版：点击「立即更新」后下载校验通过即一键自动衔接安全停机、静默替换并重启新版
             if ap.is_frozen():
+                self.lbl_dl_info.setText("✓ 校验通过，正在静默替换并自动重启至新版本...")
                 self._trigger_install_handoff()
                 return
             # 源码开发态：停留在确认按钮，防止开发测试时误关进程

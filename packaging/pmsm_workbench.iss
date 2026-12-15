@@ -57,3 +57,4 @@ Name: "{autodesktop}\PMSM Workbench"; Filename: "{app}\PMSM_Workbench.exe"; Task
 
 [Run]
 Filename: "{app}\PMSM_Workbench.exe"; Description: "{cm:LaunchProgram,PMSM Workbench}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\PMSM_Workbench.exe"; Flags: nowait skipifnotsilent

@@ -9,7 +9,7 @@ PMSM Workbench — 跨平台软件 OTA 检查更新、下载校验与安装拉�
   4. 校验通过后按平台拉起更新：
      - Windows `installer` (`Setup.exe`): `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /NORESTART` 静默覆盖并自动重启；
      - Windows `portable` (`.zip`): 在资源管理器中定位选中压缩包；
-     - macOS `dmg`: 调用 `open` 挂载镜像并打开拖放替换窗口。
+     - macOS `dmg`: 冻结安装态自动拉起后台脱离脚本，以 `hdiutil -nobrowse` 静默挂载、`ditto` 原子替换 `.app`（含失败回滚）、自动卸载镜像并重启新版；只读卷/源码态优雅回退为 `open` 打开 `.dmg`。
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import ssl
 import subprocess
 import sys
@@ -330,6 +331,229 @@ def download_and_verify(
     return final_path
 
 
+def resolve_macos_app_bundle(executable: Path | None = None) -> Path | None:
+    """从可执行文件路径解析所属 macOS `.app` 包根目录（非 `.app` 结构返回 `None`）。"""
+    raw = Path(sys.executable if executable is None else executable)
+    candidates = [raw]
+    try:
+        resolved = raw.resolve()
+        if resolved != raw:
+            candidates.append(resolved)
+    except OSError:
+        pass
+    for exe in candidates:
+        parts = exe.parents
+        if len(parts) >= 3 and parts[0].name == "MacOS" and parts[1].name == "Contents" and parts[2].suffix == ".app":
+            return parts[2]
+    return None
+
+
+def can_self_replace_macos_app(app_bundle: Path) -> bool:
+    """判断 macOS `.app` 是否位于可安全原地静默替换的本地可写目录（排除只读挂载卷与 AppTranslocation）。"""
+    if app_bundle.suffix != ".app" or not app_bundle.is_dir():
+        return False
+    try:
+        resolved_str = str(app_bundle.resolve())
+    except OSError:
+        resolved_str = str(app_bundle)
+    if resolved_str.startswith("/Volumes/") or "/AppTranslocation/" in resolved_str:
+        return False
+    parent = app_bundle.parent
+    return os.access(parent, os.W_OK) and os.access(app_bundle, os.W_OK)
+
+
+def build_macos_self_update_script(
+    *,
+    dmg_path: Path,
+    target_app: Path,
+    old_pid: int,
+    app_bundle_name: str = "PMSM Workbench.app",
+    relaunch: bool = True,
+    cleanup_dmg: bool = True,
+) -> str:
+    """生成 macOS 无窗口静默挂载 DMG、ditto 原子替换 `.app`（含失败回滚）、自动卸载并重启新版的 POSIX 脚本。"""
+    q_dmg = shlex.quote(str(dmg_path))
+    q_target = shlex.quote(str(target_app))
+    q_parent = shlex.quote(str(target_app.parent))
+    q_app_name = shlex.quote(app_bundle_name)
+    relaunch_flag = 1 if relaunch else 0
+    cleanup_dmg_flag = 1 if cleanup_dmg else 0
+    return f"""#!/bin/sh
+set -u
+
+OLD_PID={int(old_pid)}
+DMG_PATH={q_dmg}
+TARGET_APP={q_target}
+PARENT_DIR={q_parent}
+APP_NAME={q_app_name}
+RELAUNCH={relaunch_flag}
+CLEANUP_DMG={cleanup_dmg_flag}
+STAGE_APP="$PARENT_DIR/.${{APP_NAME}}.ota_new.$$"
+BAK_APP="$PARENT_DIR/.${{APP_NAME}}.ota_bak.$$"
+MNT_DIR="$(mktemp -d /tmp/pmsm_ota_mnt.XXXXXX)"
+SELF_SCRIPT="$0"
+REPLACED=0
+DETACHED=0
+
+log() {{
+    printf '[%s] %s\\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1"
+}}
+
+cleanup() {{
+    if [ -n "${{MNT_DIR:-}}" ] && [ -d "$MNT_DIR" ]; then
+        if [ "$DETACHED" -eq 0 ]; then
+            hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true
+        fi
+        rmdir "$MNT_DIR" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$STAGE_APP" >/dev/null 2>&1 || true
+    if [ "$REPLACED" -eq 1 ]; then
+        rm -rf "$BAK_APP" >/dev/null 2>&1 || true
+        if [ "$CLEANUP_DMG" -eq 1 ]; then
+            rm -f "$DMG_PATH" >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f "$SELF_SCRIPT" >/dev/null 2>&1 || true
+}}
+trap cleanup EXIT
+
+fail_fallback() {{
+    log "ERROR: $1"
+    if [ "$REPLACED" -eq 0 ] && [ -d "$BAK_APP" ] && [ ! -e "$TARGET_APP" ]; then
+        log "Rolling back previous app bundle..."
+        mv "$BAK_APP" "$TARGET_APP" >/dev/null 2>&1 || true
+    fi
+    if [ -n "${{MNT_DIR:-}}" ] && [ "$DETACHED" -eq 0 ]; then
+        hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true
+        DETACHED=1
+    fi
+    if [ "$RELAUNCH" -eq 1 ] && [ -f "$DMG_PATH" ]; then
+        log "Falling back to manual DMG window: $DMG_PATH"
+        open "$DMG_PATH" >/dev/null 2>&1 || true
+    fi
+    exit 1
+}}
+
+log "Starting PMSM Workbench macOS silent OTA replacement (old_pid=$OLD_PID)"
+
+is_old_pid_alive() {{
+    if ! kill -0 "$OLD_PID" 2>/dev/null; then
+        return 1
+    fi
+    _st="$(ps -o state= -p "$OLD_PID" 2>/dev/null | tr -d '[:space:]')"
+    case "$_st" in
+        ""|Z*) return 1 ;;
+        *) return 0 ;;
+    esac
+}}
+
+# 1. Wait up to 15s for old process to exit cleanly
+if [ "$OLD_PID" -gt 1 ]; then
+    i=0
+    while [ "$i" -lt 75 ]; do
+        if ! is_old_pid_alive; then
+            break
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    if is_old_pid_alive; then
+        fail_fallback "Timed out waiting for old process $OLD_PID to exit"
+    fi
+fi
+
+# 2. Headless mount DMG (-nobrowse avoids any Finder window or desktop disk icon)
+log "Attaching DMG headlessly at $MNT_DIR"
+if ! hdiutil attach -nobrowse -readonly -noverify -mountpoint "$MNT_DIR" "$DMG_PATH" </dev/null >/dev/null; then
+    fail_fallback "hdiutil attach failed for $DMG_PATH"
+fi
+
+SRC_APP="$MNT_DIR/$APP_NAME"
+if [ ! -d "$SRC_APP" ]; then
+    SRC_APP=""
+    for cand in "$MNT_DIR"/*.app; do
+        if [ -d "$cand" ]; then
+            SRC_APP="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$SRC_APP" ] || [ ! -d "$SRC_APP" ]; then
+    fail_fallback "No .app bundle found inside DMG"
+fi
+
+# 3. Copy new .app into sibling staging path on same filesystem via ditto
+log "Staging new bundle via ditto: $SRC_APP -> $STAGE_APP"
+rm -rf "$STAGE_APP"
+if ! ditto "$SRC_APP" "$STAGE_APP"; then
+    fail_fallback "ditto copy failed"
+fi
+
+# 4. Detach DMG right after ditto completes
+log "Detaching DMG"
+hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true
+DETACHED=1
+
+# 5. Atomic swap with automatic rollback protection
+log "Swapping bundle atomically: $TARGET_APP"
+rm -rf "$BAK_APP"
+if ! mv "$TARGET_APP" "$BAK_APP"; then
+    fail_fallback "Failed to move existing app to backup path"
+fi
+if ! mv "$STAGE_APP" "$TARGET_APP"; then
+    mv "$BAK_APP" "$TARGET_APP" >/dev/null 2>&1 || true
+    fail_fallback "Failed to move staged app into target path (rolled back)"
+fi
+REPLACED=1
+
+# 6. Clear quarantine xattr and refresh bundle mtime for LaunchServices
+xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
+touch "$TARGET_APP" >/dev/null 2>&1 || true
+
+# 7. Clean up backup and consumed DMG
+rm -rf "$BAK_APP" >/dev/null 2>&1 || true
+if [ "$CLEANUP_DMG" -eq 1 ]; then
+    rm -f "$DMG_PATH" >/dev/null 2>&1 || true
+fi
+
+# 8. Relaunch updated application cleanly
+if [ "$RELAUNCH" -eq 1 ]; then
+    log "Relaunching updated app: $TARGET_APP"
+    open "$TARGET_APP" >/dev/null 2>&1 || true
+fi
+log "Silent OTA replacement completed successfully."
+exit 0
+"""
+
+
+def _launch_macos_silent_dmg_updater(dmg_path: Path, target_app: Path) -> None:
+    """将 macOS 静默替换脚本落盘并以脱离会话启动，过程日志写入用户配置目录。"""
+    script_text = build_macos_self_update_script(
+        dmg_path=dmg_path,
+        target_app=target_app,
+        old_pid=os.getpid(),
+        app_bundle_name=target_app.name,
+        relaunch=True,
+        cleanup_dmg=True,
+    )
+    script_path = Path(tempfile.gettempdir()) / f"pmsm_ota_apply_{os.getpid()}.sh"
+    script_path.write_text(script_text, encoding="utf-8")
+    os.chmod(script_path, 0o700)
+
+    log_dir = ap.user_config_dir()
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "last_ota_update.log"
+    with log_path.open("wb") as log_fp:
+        subprocess.Popen(
+            ["/bin/sh", str(script_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=log_fp,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+
 def launch_installer(installer_path: Path, kind: str) -> None:
     """跨平台拉起已校验通过的安装包（调用前主窗体须已完成电机安全停机并释放串口）。"""
     p = Path(installer_path)
@@ -355,6 +579,11 @@ def launch_installer(installer_path: Path, kind: str) -> None:
         return
 
     if sys.platform == "darwin":
+        if kind == "dmg" and ap.is_frozen():
+            target_app = resolve_macos_app_bundle()
+            if target_app is not None and can_self_replace_macos_app(target_app):
+                _launch_macos_silent_dmg_updater(p, target_app)
+                return
         subprocess.Popen(["open", str(p)])
         return
 
@@ -466,4 +695,25 @@ def run_self_test() -> None:
             caught = True
         assert caught and not (dl_dir / "tampered.exe").exists() and not (dl_dir / "tampered.exe.part").exists()
 
-    print("OTA_UPDATER_SELF_TEST_PASS (SemVer + 双平台产物优选 + 镜像重写 + SHA256 校验与篡改拦截)")
+        # macOS .app 路径解析、可替换性守卫与脱离脚本语法检查
+        fake_app = td_p / "PMSM Workbench.app"
+        fake_exe = fake_app / "Contents" / "MacOS" / "PMSM Workbench"
+        fake_exe.parent.mkdir(parents=True, exist_ok=True)
+        fake_exe.write_bytes(b"bin")
+        assert resolve_macos_app_bundle(fake_exe) == fake_app
+        assert resolve_macos_app_bundle(td_p / "python3") is None
+        assert can_self_replace_macos_app(fake_app)
+        assert not can_self_replace_macos_app(Path("/Volumes/PMSM/PMSM Workbench.app"))
+        sh_txt = build_macos_self_update_script(
+            dmg_path=td_p / "PMSM Workbench v1.2.0.dmg",
+            target_app=fake_app,
+            old_pid=0,
+            relaunch=False,
+            cleanup_dmg=True,
+        )
+        assert "hdiutil attach -nobrowse" in sh_txt and "ditto" in sh_txt and "fail_fallback" in sh_txt
+        if sys.platform != "win32":
+            sh_check = subprocess.run(["/bin/sh", "-n"], input=sh_txt, text=True, capture_output=True)
+            assert sh_check.returncode == 0, f"Shell syntax error: {sh_check.stderr}"
+
+    print("OTA_UPDATER_SELF_TEST_PASS (SemVer + 双平台产物优选 + 镜像重写 + SHA256 校验 + macOS 静默替换脚本校验)")

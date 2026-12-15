@@ -36,7 +36,7 @@ Built around an **open wire protocol + external object dictionary (`PMSM-EDS`)**
 | **Calibration & Acceptance** | Single-UART Modbus bench polarity checks, Hall/encoder calibration, and staged functional acceptance tests with non-blocking safety gates and one-click C macro export. |
 | **Automated Experiments** | Ships with universal [`exp_speed_step_response.py`](experiments/exp_speed_step_response.py); mount any external `exp_*.py` folder directly from the UI via **Load Directory** (persisted automatically). |
 | **Serial Terminal** | Zero-handshake ASCII/HEX serial utility with periodic send and generic JustFloat / ASCII CSV waveform plotting. |
-| **Automatic OTA Updates** | Checks [GitHub Releases](https://github.com/fatirzainakbar-afk/PMSM_Workbench/releases) silently on launch and automatically prompts when a newer release is available. One-click **Update Now** downloads with progress, verifies SHA256, runs the motor safe-shutdown guard, and hands off cleanly to the platform installer (supports mirror prefix and custom manifest URLs). |
+| **Automatic OTA Updates** | Checks [GitHub Releases](https://github.com/fatirzainakbar-afk/PMSM_Workbench/releases) silently on launch and automatically prompts when a newer release is available. One-click **Update Now** downloads with progress, verifies SHA256, runs the motor safe-shutdown guard, and silently replaces & auto-relaunches the updated app on both macOS and Windows (supports mirror prefix and custom manifest URLs). |
 
 ---
 
