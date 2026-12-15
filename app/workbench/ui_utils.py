@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+import time
 from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
@@ -118,11 +119,32 @@ class NoWheelFilter(QObject):
         return super().eventFilter(watched, event)
 
 
+class _DisabledPopupItemGuard(QObject):
+    """拦截 QComboBox 下拉列表对禁用项的鼠标点击，防止 Windows Qt 6 弹窗误发射 activated(0)。"""
+
+    def __init__(self, combo: QComboBox) -> None:
+        super().__init__(combo)
+        self._combo = combo
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        etype = event.type()
+        if etype in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            view = self._combo.view()
+            pos_fn = getattr(event, "position", None)
+            pt = pos_fn().toPoint() if callable(pos_fn) else getattr(event, "pos", lambda: None)()
+            if view is not None and pt is not None:
+                idx = view.indexAt(pt)
+                if idx.isValid() and not bool(idx.flags() & Qt.ItemFlag.ItemIsEnabled):
+                    return True
+        return super().eventFilter(watched, event)
+
+
 class DeviceBoundCombo(QComboBox):
     """
     权威确认型下拉框 (Request -> Ack -> Commit)：
       - 内部只保存经板卡同步或写回执确认的 `_confirmed_data`；
       - 用户选中某项后先保持原确认显示，发令等待固件 ACK，仅 ACK 成功才真正切换显示；
+      - 自动过滤禁用项误触、与已确认值相同的重复发令，以及刚提交后的短暂旧轮询回弹；
       - 下拉菜单展开期间自动免疫后台轮询刷新。
     """
 
@@ -131,6 +153,11 @@ class DeviceBoundCombo(QComboBox):
         self._confirmed_data: Any = None
         self._has_confirmed: bool = False
         self._commit_fn: Callable[[Any, str], bool] | None = None
+        self._commit_hold_until: float = 0.0
+        self._popup_guard = _DisabledPopupItemGuard(self)
+        vp = self.view().viewport() if self.view() is not None else None
+        if vp is not None:
+            vp.installEventFilter(self._popup_guard)
         self.activated.connect(self._on_user_activated)
 
     def set_commit_handler(self, fn: Callable[[Any, str], bool]) -> None:
@@ -148,24 +175,68 @@ class DeviceBoundCombo(QComboBox):
         self.blockSignals(False)
         return True
 
+    def set_items(self, items: list[tuple[str, Any]], *, fallback_data: Any = None) -> None:
+        """按能力集合原子重建可选条目（仅展示当前固件支持的项；条目未变时零刷新以防打断交互）。"""
+        cur = [(self.itemText(i), self.itemData(i)) for i in range(self.count())]
+        if cur == items:
+            return
+        self.blockSignals(True)
+        self.clear()
+        for label, data in items:
+            self.addItem(label, data)
+        if self._has_confirmed:
+            idx = self.findData(self._confirmed_data)
+            if idx >= 0:
+                self.setCurrentIndex(idx)
+            elif fallback_data is not None and self.findData(fallback_data) >= 0:
+                self.setCurrentIndex(self.findData(fallback_data))
+                self._confirmed_data = fallback_data
+            elif self.count() > 0:
+                self.setCurrentIndex(0)
+        elif fallback_data is not None and self.findData(fallback_data) >= 0:
+            self.setCurrentIndex(self.findData(fallback_data))
+        self.blockSignals(False)
+
     def sync_confirmed(self, data: Any, *, force: bool = False) -> bool:
-        """同步板卡权威确认值到界面（下拉菜单正展开时跳过防抢焦）。"""
-        if not force and self.view().isVisible():
-            return False
+        """同步板卡权威确认值到界面（下拉菜单正展开或刚完成本地提交时跳过防抢焦/回弹）。"""
+        if not force:
+            if self.view() is not None and self.view().isVisible():
+                return False
+            if self._has_confirmed and time.monotonic() < self._commit_hold_until:
+                if data == self._confirmed_data:
+                    self._commit_hold_until = 0.0
+                else:
+                    return False
         if self._select_data_silently(data):
             self._confirmed_data = data
             self._has_confirmed = True
             return True
         return False
 
+    def _is_row_enabled(self, idx: int) -> bool:
+        model = self.model()
+        if model is None:
+            return True
+        mi = model.index(idx, 0)
+        if not mi.isValid():
+            return False
+        return bool(mi.flags() & Qt.ItemFlag.ItemIsEnabled)
+
     def _on_user_activated(self, idx: int) -> None:
-        if idx < 0:
+        if idx < 0 or not self._is_row_enabled(idx):
+            if self._has_confirmed:
+                self._select_data_silently(self._confirmed_data)
             return
         proposed_data = self.itemData(idx)
         proposed_text = self.itemText(idx)
         if self._commit_fn is None:
             self._confirmed_data = proposed_data
             self._has_confirmed = True
+            return
+
+        # 若目标值与板卡已确认值完全一致，直接跳过重复发令（显式重发请使用专用 ↻ 按钮）
+        if self._has_confirmed and proposed_data == self._confirmed_data:
+            self._select_data_silently(self._confirmed_data)
             return
 
         # 先守住原确认显示，绝不在固件 ACK 前抢跑变脸
@@ -176,6 +247,7 @@ class DeviceBoundCombo(QComboBox):
         if ok:
             self._confirmed_data = proposed_data
             self._has_confirmed = True
+            self._commit_hold_until = time.monotonic() + 0.45
             self._select_data_silently(proposed_data)
         elif self._has_confirmed:
             self._select_data_silently(self._confirmed_data)

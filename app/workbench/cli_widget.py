@@ -384,12 +384,12 @@ class ModbusCliWidget(QWidget):
         self._queue.put(cmd_s)
 
     def log_ui_action(self, cmd_equiv: str, ok: bool, detail: str = "") -> None:
-        """将右侧快捷控台或示波器触发的 Modbus 指令回显到 CLI 流水线，保持操作审计统一。"""
-        self._append_line("cmd", f"[UI] modbus> {cmd_equiv}")
+        """将右侧快捷控台或示波器触发的 Modbus 指令回显到 CLI 流水线（线程安全，可从任意工作线程调用）。"""
+        self.sig_output.emit("cmd", f"[UI] modbus> {cmd_equiv}")
         if ok:
-            self._append_line("ok", f"  ✓ {detail}" if detail else "  ✓ OK")
+            self.sig_output.emit("ok", f"  ✓ {detail}" if detail else "  ✓ OK")
         else:
-            self._append_line("err", f"  ✖ {detail}" if detail else "  ✖ 失败")
+            self.sig_output.emit("err", f"  ✖ {detail}" if detail else "  ✖ 失败")
 
     def _render_line(self, kind: str, text: str, t: ThemeTokens) -> None:
         fmt = QTextCharFormat()

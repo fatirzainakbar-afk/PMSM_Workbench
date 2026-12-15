@@ -39,6 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     from workbench.theme import build_app_stylesheet, detect_system_theme, set_current_theme
 
     app = QApplication(sys.argv if argv is None else ["pmsm_workbench", *argv])
+    if sys.platform == "win32":
+        # Windows 原生样式叠加全局自定义 QSS 时，QComboBox 弹窗易出现点击命中错位；统一采用 Fusion 跨平台样式
+        app.setStyle("Fusion")
     app.setApplicationName(ap.APP_NAME)
     app.setApplicationVersion(ap.APP_VERSION)
     icon_file = ap.app_icon_path()

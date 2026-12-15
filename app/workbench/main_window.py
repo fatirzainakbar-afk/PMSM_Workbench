@@ -1298,19 +1298,12 @@ class MainWindow(QMainWindow):
             threading.Thread(target=_stop_job, name="wb-stop-telem", daemon=True).start()
 
     def _apply_channel_capabilities(self, ident: bc.SysIdentity | None) -> None:
-        """依据 0xFE00 能力掩码裁剪固件相关控件条目（控制模式/刹车/同步核/遥测协议），并同步通道显隐。"""
-        # 1. 恢复或按 MOTOR_CAPS 裁剪运行控制模式/停机/同步核条目
-        mode_model = self.cb_ctrl_mode.model()
-        stop_model = self.cb_stop_mode.model()
+        """依据 0xFE00 能力掩码动态仅展示固件支持的控件条目（控制模式/停机/同步核/遥测源），并同步通道显隐。"""
+        all_ctrl_modes = [(f"{k}:{v}", k) for k, v in mt.CTRL_MODE_NAMES.items()]
+        all_stop_modes = [("0:FREE (自由滑行)", 0), ("1:BRAKE (电子刹车)", 1)]
         if ident is None or ident.caps == 0:
-            for i in range(self.cb_ctrl_mode.count()):
-                it = mode_model.item(i) if hasattr(mode_model, "item") else None
-                if it is not None:
-                    it.setEnabled(True)
-            for i in range(self.cb_stop_mode.count()):
-                it = stop_model.item(i) if hasattr(stop_model, "item") else None
-                if it is not None:
-                    it.setEnabled(True)
+            self.cb_ctrl_mode.set_items(all_ctrl_modes, fallback_data=2)
+            self.cb_stop_mode.set_items(all_stop_modes, fallback_data=0)
             self._sync_mode_addr = None
             self.cb_sync_mode.setEnabled(True)
             self.scope_tab.set_board_caps(
@@ -1321,17 +1314,17 @@ class MainWindow(QMainWindow):
                 has_adrc=True,
             )
         else:
-            for i in range(self.cb_ctrl_mode.count()):
-                m_val = int(self.cb_ctrl_mode.itemData(i))
-                it = mode_model.item(i) if hasattr(mode_model, "item") else None
-                if it is not None:
-                    it.setEnabled(bool(ident.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + m_val))))
+            supported_modes = [
+                (f"{k}:{v}", k)
+                for k, v in mt.CTRL_MODE_NAMES.items()
+                if bool(ident.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + k)))
+            ]
+            self.cb_ctrl_mode.set_items(supported_modes or all_ctrl_modes, fallback_data=2)
             has_brake = bool(ident.caps & bc.CAP_HW_BRAKE)
-            for i in range(self.cb_stop_mode.count()):
-                s_val = int(self.cb_stop_mode.itemData(i))
-                it = stop_model.item(i) if hasattr(stop_model, "item") else None
-                if it is not None:
-                    it.setEnabled(True if s_val == 0 else has_brake)
+            self.cb_stop_mode.set_items(
+                all_stop_modes if has_brake else [all_stop_modes[0]],
+                fallback_data=0,
+            )
             is_hall = ident.sensor_type == mt.SENSOR_HALL
             has_adrc = ident.spd_reg_type == 4
             sync_obj = self._board_profile.find_by_role("spd_sync_mode") if self._board_profile is not None else None
@@ -1347,10 +1340,20 @@ class MainWindow(QMainWindow):
                 if (has_sync and self._sync_mode_addr is not None)
                 else f"当前板卡 ({mt.SENSOR_TYPE_NAMES.get(ident.sensor_type, str(ident.sensor_type))}) 未启用 Hall 观测同步核"
             )
+            if ident.chan_caps:
+                has_bin32 = ident.has_telem_bin32
+                has_jf4 = ident.has_telem_jf4
+                # 兼容仅声明 DATA_TELEM 尚未细分 BIN32/JF4 能力位的固件，避免误裁空全部遥测源
+                if ident.has_data_telem and (not has_bin32) and (not has_jf4):
+                    has_bin32 = True
+                    has_jf4 = True
+            else:
+                has_bin32 = True
+                has_jf4 = True
             self.scope_tab.set_board_caps(
                 foc_freq_hz=ident.foc_freq_hz or 20000,
-                has_bin32=ident.has_telem_bin32 if ident.chan_caps else True,
-                has_jf4=ident.has_telem_jf4 if ident.chan_caps else True,
+                has_bin32=has_bin32,
+                has_jf4=has_jf4,
                 sensor_type=ident.sensor_type,
                 has_adrc=has_adrc,
             )

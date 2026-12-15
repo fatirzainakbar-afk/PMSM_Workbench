@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 APP_NAME = "PMSM Workbench"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 APP_BUNDLE_ID = "com.pmsm.workbench"
 APP_AUTHOR = "fatirzainakbar-afk"
 APP_LICENSE = "Apache-2.0"
@@ -25,6 +25,7 @@ GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 DEFAULT_OTA_MANIFEST_URL = (
     f"{GITHUB_REPO_URL}/releases/latest/download/release_manifest.json"
 )
+GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"{GITHUB_REPO_URL}/releases"
 PROTOCOL_DOC_URL = f"{GITHUB_REPO_URL}/blob/main/firmware_integration/protocol_spec.md"
 ISSUES_PAGE_URL = f"{GITHUB_REPO_URL}/issues"

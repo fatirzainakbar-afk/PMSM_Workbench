@@ -111,16 +111,7 @@ class ScopeWidget(QWidget):
 
         bar.addWidget(QLabel("遥测源:"))
         self.cb_group = DeviceBoundCombo()
-        self.cb_group.addItem("0: OFF (板卡遥测已关闭)", ("off", 0))
-        self.cb_group.addItem("16: BIN_ADRC (12ch 32B 推荐)", ("bin32", 16))
-        self.cb_group.addItem("17: BIN_HALL_GEO (32B 几何捕获)", ("bin32", 17))
-        self.cb_group.addItem("18: BIN_FOC_INNER (12ch 内环)", ("bin32", 18))
-        self.cb_group.addItem("1: JF SPEED (4ch)", ("justfloat", 1))
-        self.cb_group.addItem("2: JF ADRC (4ch)", ("justfloat", 2))
-        self.cb_group.addItem("3: JF CURR (4ch)", ("justfloat", 3))
-        self.cb_group.addItem("4: JF PHASE (4ch)", ("justfloat", 4))
-        self.cb_group.addItem("5: JF PWM (4ch)", ("justfloat", 5))
-        self.cb_group.addItem("6: JF HALL (4ch)", ("justfloat", 6))
+        self._rebuild_group_items()
         self.cb_group.sync_confirmed(("off", 0), force=True)
         self.cb_group.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cb_group.setMinimumContentsLength(14)
@@ -458,6 +449,34 @@ class ScopeWidget(QWidget):
         """注入经 CMD 写板卡 0x0106/0x011C 的同步提交器 (group_id, div, write_group, write_div) -> ack_ok。"""
         self._telem_commit_fn = fn
 
+    def _rebuild_group_items(self) -> None:
+        """按板卡能力掩码仅展示当前固件支持的遥测源（不支持的条目直接隐去，不留灰置死项）。"""
+        is_hall_ok = self._board_sensor_type in (None, 1)
+        items: list[tuple[str, Any]] = [("0: OFF (板卡遥测已关闭)", ("off", 0))]
+        if self._board_has_bin32:
+            items.append((
+                "16: BIN_ADRC (12ch 32B 推荐)" if self._board_has_adrc else "16: BIN_CTRL (12ch 32B 推荐)",
+                ("bin32", 16),
+            ))
+            if is_hall_ok:
+                items.append(("17: BIN_HALL_GEO (32B 几何捕获)", ("bin32", 17)))
+            items.append(("18: BIN_FOC_INNER (12ch 内环)", ("bin32", 18)))
+        if self._board_has_jf4:
+            items.append(("1: JF SPEED (4ch)", ("justfloat", 1)))
+            if self._board_has_adrc:
+                items.append(("2: JF ADRC (4ch)", ("justfloat", 2)))
+            items.append(("3: JF CURR (4ch)", ("justfloat", 3)))
+            items.append(("4: JF PHASE (4ch)", ("justfloat", 4)))
+            items.append(("5: JF PWM (4ch)", ("justfloat", 5)))
+            if self._board_sensor_type == 4:
+                lbl6 = "6: JF ABZ (4ch)"
+            elif self._board_sensor_type == 1:
+                lbl6 = "6: JF HALL (4ch)"
+            else:
+                lbl6 = "6: JF SENSOR (4ch)"
+            items.append((lbl6, ("justfloat", 6)))
+        self.cb_group.set_items(items, fallback_data=("off", 0))
+
     def set_board_caps(
         self,
         *,
@@ -473,24 +492,7 @@ class ScopeWidget(QWidget):
         self._board_sensor_type = sensor_type
         self._board_has_adrc = bool(has_adrc)
         self._engine.set_board_context(sensor_type=sensor_type, has_adrc=self._board_has_adrc)
-
-        for i in range(self.cb_group.count()):
-            data = self.cb_group.itemData(i)
-            if not data:
-                continue
-            _proto, gid = data
-            if gid == 16:
-                self.cb_group.setItemText(
-                    i,
-                    "16: BIN_ADRC (12ch 32B 推荐)" if self._board_has_adrc else "16: BIN_CTRL (12ch 32B 推荐)",
-                )
-            elif gid == 6:
-                if sensor_type == 4:
-                    self.cb_group.setItemText(i, "6: JF ABZ (4ch)")
-                elif sensor_type == 1:
-                    self.cb_group.setItemText(i, "6: JF HALL (4ch)")
-                else:
-                    self.cb_group.setItemText(i, "6: JF SENSOR (4ch)")
+        self._rebuild_group_items()
 
         if foc_freq_hz > 0:
             self._board_foc_hz = int(foc_freq_hz)
@@ -503,19 +505,13 @@ class ScopeWidget(QWidget):
         self._refresh_preset_items()
 
     def _refresh_preset_items(self) -> None:
-        """依据板卡能力 (Hall/ADRC) 与当前流实际通道动态启用/禁用快捷视图，避免切出空画布。"""
-        model = self.cb_preset.model()
+        """依据板卡能力 (Hall/ADRC) 与当前流实际通道动态仅展示可用的快捷视图。"""
         col_set = set(self._col_names)
         is_hall_ok = self._board_sensor_type in (None, 1)
         is_abz_ok = self._board_sensor_type in (None, 4)
-        for i in range(self.cb_preset.count()):
-            txt = self.cb_preset.itemText(i)
-            item = model.item(i) if hasattr(model, "item") else None
-            if item is None:
-                continue
-            if txt not in CHANNEL_PRESETS:
-                item.setEnabled(True)
-                continue
+        ordered_presets = ("速度跟踪", "ADRC同步", "电流电压", "三相内环", "霍尔几何", "ABZ编码器")
+        want_items: list[str] = ["快捷视图..."]
+        for txt in ordered_presets:
             cap_ok = True
             if txt == "ADRC同步":
                 cap_ok = self._board_has_adrc
@@ -524,34 +520,28 @@ class ScopeWidget(QWidget):
             elif txt == "ABZ编码器":
                 cap_ok = is_abz_ok
             col_ok = (not col_set) or bool(CHANNEL_PRESETS[txt] & col_set)
-            item.setEnabled(cap_ok and col_ok)
+            if cap_ok and col_ok:
+                want_items.append(txt)
+        want_items.extend(("全选", "清空"))
+
+        cur_items = [self.cb_preset.itemText(i) for i in range(self.cb_preset.count())]
+        if cur_items == want_items:
+            return
+        self.cb_preset.blockSignals(True)
+        self.cb_preset.clear()
+        self.cb_preset.addItems(want_items)
+        self.cb_preset.setCurrentIndex(0)
+        self.cb_preset.blockSignals(False)
 
     def set_link_state(self, link_mask: int) -> None:
-        """按通信通道位掩码与板卡能力精准门控遥测源（条目级）、分频与重发按钮。"""
+        """按通信通道位掩码门控遥测源、分频与重发按钮。"""
         self._link_mask = int(link_mask)
         has_cmd = bool(link_mask & LINK_CMD)
-        is_hall_ok = self._board_sensor_type in (None, 1)
-
-        model = self.cb_group.model()
-        for i in range(self.cb_group.count()):
-            _proto, gid = self.cb_group.itemData(i)
-            item = model.item(i) if hasattr(model, "item") else None
-            if item is not None:
-                if gid == 0:
-                    item.setEnabled(has_cmd)
-                elif gid == 17:
-                    item.setEnabled(has_cmd and self._board_has_bin32 and is_hall_ok)
-                elif gid >= 16:
-                    item.setEnabled(has_cmd and self._board_has_bin32)
-                elif gid == 2:
-                    item.setEnabled(has_cmd and self._board_has_jf4 and self._board_has_adrc)
-                else:
-                    item.setEnabled(has_cmd and self._board_has_jf4)
 
         self.cb_group.setEnabled(has_cmd)
         if has_cmd:
             self.cb_group.setToolTip(
-                "与板卡 0x0106 实时同步；选中先经 CMD 下发，收到固件 ACK 后生效（0:OFF 可关遥测降 ISR 负载）"
+                "与板卡 0x0106 实时同步；仅列出当前固件支持的遥测源，选中经 CMD 下发收到 ACK 后生效"
             )
         else:
             self.cb_group.setToolTip("需先连接 CMD (Modbus) 串口；如需零握手通用 JustFloat/CSV 波形请切至「串口终端」页")

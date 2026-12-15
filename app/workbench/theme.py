@@ -516,6 +516,10 @@ QComboBox QAbstractItemView {{
     border: 1px solid {t.border_strong};
     selection-background-color: {t.btn_checked_bg};
     selection-color: {t.btn_checked_fg};
+    outline: none;
+}}
+QComboBox QAbstractItemView::item:disabled {{
+    color: {t.disabled_fg};
 }}
 QCheckBox:disabled {{
     color: {t.disabled_fg};
