@@ -106,7 +106,7 @@ python3.12 -m venv .venv
 推送与 [`app/_app_paths.py`](app/_app_paths.py) 中 `APP_VERSION` 一致的 `v*` 标签即可触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)，在 GitHub Actions 云端并行产出 macOS `.dmg`、Windows `Setup.exe` / `Portable.zip` 及含 SHA256 与变更日志的统一 `release_manifest.json`：
 
 ```bash
-git tag v1.0.0
+git tag v<版本>
 git push origin main --tags
 ```
 

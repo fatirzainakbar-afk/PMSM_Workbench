@@ -104,7 +104,7 @@ python3.12 -m venv .venv
 Push a `v*` tag matching `APP_VERSION` in [`app/_app_paths.py`](app/_app_paths.py) to run [`.github/workflows/release.yml`](.github/workflows/release.yml), building macOS `.dmg`, Windows `Setup.exe` / `Portable.zip`, and unified SHA256 `release_manifest.json` in parallel:
 
 ```bash
-git tag v1.0.0
+git tag v<ver>
 git push origin main --tags
 ```
 

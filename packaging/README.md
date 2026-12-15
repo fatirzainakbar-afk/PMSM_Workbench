@@ -15,8 +15,8 @@
 无需在本地准备 Windows 电脑。将本仓库关联至 GitHub 后，只需在 macOS 执行：
 
 ```bash
-# 1. 确认 app/_app_paths.py 中的 APP_VERSION 与即将发布的标签一致（如 "1.0.0"）
-git tag v1.0.0
+# 1. 确认 app/_app_paths.py 中的 APP_VERSION 与即将发布的标签一致
+git tag v<版本>
 git push origin main --tags
 ```
 
