@@ -21,7 +21,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtCore import QEvent, QTimer, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFocusEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -152,7 +152,7 @@ class OdParamsWidget(QWidget):
     """独立对象字典实时调参台组件。"""
 
     sig_status = Signal(str)
-    sig_param_written = Signal(int, int)  # reg_addr, val32
+    sig_param_written = Signal(int, object)  # reg_addr, u32_val (object 避免 Bit31=1 触发 PySide6 int32 溢出闪退)
     sig_sys_action = Signal(str, bool, str)  # cmd_name, ok, detail
     sig_profile_changed = Signal(object)  # op.OdProfile | None
 
@@ -172,6 +172,8 @@ class OdParamsWidget(QWidget):
         self._dirty_rows: set[int] = set()
         self._inactive_rows: set[int] = set()
         self._populating = False
+        self._pending_commit_row: int | None = None
+        self._committing = False
         self._cmd_connected = False
         self._spd_algo = "unknown"  # "lsef" | "pi" | "unknown"
         self._sensor_type: int | None = None
@@ -564,17 +566,37 @@ class OdParamsWidget(QWidget):
         self.tbl_params.setCurrentCell(row, _COL_VAL)
 
     def _on_edit_commit(self, row: int) -> None:
-        if not self._modbus.is_connected():
-            self._on_edit_cancel(row)
-            QMessageBox.warning(self, "CMD (Modbus) 未连接", "请先连接顶部 CMD 串口。")
+        if self._committing or self._pending_commit_row == row:
             return
-        ok, msg = self._write_row(row)
-        if ok:
-            self.sig_status.emit(msg)
-        else:
-            QMessageBox.warning(self, "参数写入未生效", msg)
+        self._pending_commit_row = row
+        # 延迟到下一事件循环拍执行，确保 keyPressEvent 先安全返回给 macOS Cocoa/IME，避免同步 I/O 或弹窗引发重入崩溃
+        QTimer.singleShot(0, lambda r=row: self._run_scheduled_commit(r))
+
+    def _run_scheduled_commit(self, row: int) -> None:
+        if self._pending_commit_row == row:
+            self._pending_commit_row = None
+        if self._committing or row < 0 or row >= len(self._param_metas):
+            return
+        self._committing = True
+        try:
+            if not self._modbus.is_connected():
+                self._on_edit_cancel(row)
+                QMessageBox.warning(self, "CMD (Modbus) 未连接", "请先连接顶部 CMD 串口。")
+                return
+            ok, msg = self._write_row(row)
+            if ok:
+                self.sig_status.emit(msg)
+            else:
+                QMessageBox.warning(self, "参数写入未生效", msg)
+        except Exception as exc:
+            self._on_edit_cancel(row)
+            QMessageBox.warning(self, "参数写入异常", f"执行参数下发时发生未预期异常：\n{exc}")
+        finally:
+            self._committing = False
 
     def _on_edit_cancel(self, row: int) -> None:
+        if self._pending_commit_row == row or self._committing:
+            return
         if row not in self._dirty_rows:
             return
         self._dirty_rows.discard(row)
@@ -958,7 +980,10 @@ class OdParamsWidget(QWidget):
 
     def _parse_edit_val(self, meta: mt.RegMeta, raw_txt: str) -> int:
         if meta.dtype == "Q16":
-            return mt.float_to_q16(float(raw_txt))
+            fval = float(raw_txt)
+            if not (-32768.0 <= fval < 32768.0):
+                raise ValueError("Q16 数值超出 [-32768, 32768) 范围")
+            return mt.float_to_q16(fval)
         if meta.dtype == "TEMP_DC":
             return int(round(float(raw_txt) * 10.0))
         if meta.dtype == "ENUM":
@@ -970,7 +995,13 @@ class OdParamsWidget(QWidget):
                     if lbl.upper() == upper or lbl.split()[0].upper() == upper:
                         return int(k)
             return int(tok.split()[0], 0)
-        return int(raw_txt, 0)
+        val = int(raw_txt, 0)
+        if meta.dtype == "S32":
+            if not (-0x80000000 <= val <= 0x7FFFFFFF):
+                raise ValueError("S32 数值超出 32 位有符号整数范围")
+        elif not (0 <= val <= 0xFFFFFFFF):
+            raise ValueError("数值超出 32 位无符号整数范围 (0x00000000..0xFFFFFFFF)")
+        return val
 
     def refresh_all_params(self, *, silent: bool = False) -> None:
         if not self._modbus.is_connected():
@@ -1094,9 +1125,9 @@ class OdParamsWidget(QWidget):
         raw_txt = ed.text().strip()
         try:
             val32 = self._parse_edit_val(meta, raw_txt)
-        except ValueError:
+        except (ValueError, OverflowError) as exc:
             self._on_edit_cancel(row)
-            return False, f"{meta.name} 输入格式非法: {raw_txt}"
+            return False, f"{meta.name} 输入格式非法: {raw_txt} ({exc})"
 
         ok, exc, msg = self._modbus.write_u32(meta.addr, val32)
         if not ok:

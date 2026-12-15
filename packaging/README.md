@@ -1,6 +1,6 @@
 # PMSM Workbench 跨平台独立软件打包与云端发版指南
 
-本目录提供将 `PMSM Workbench` 打包为**零 Python 环境依赖、隐藏源码、点开即用**的独立桌面安装包所需的全套配置：
+本目录提供将 `PMSM Workbench` 打包为**零 Python 环境依赖、防止文件误改、点开即用**的独立桌面安装包所需的全套配置：
 
 - [`requirements.txt`](requirements.txt)：最小运行依赖清单（`PySide6-Essentials`、`pyqtgraph`、`numpy`、`pyserial`、`pymodbus`）
 - [`pmsm_workbench.spec`](pmsm_workbench.spec)：跨平台 PyInstaller `--onedir` 瘦身打包规范（自动内嵌三端图标与公开板卡字典，剔除 QtWebEngine 等冗余模块）

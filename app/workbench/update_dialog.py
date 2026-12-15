@@ -117,7 +117,7 @@ class OtaCheckWorker(QThread):
 class _OtaDownloadWorker(QThread):
     """后台流式下载 + SHA256 校验线程。"""
 
-    sig_progress = Signal(int, int, float)  # downloaded_bytes, total_bytes, speed_bps
+    sig_progress = Signal(object, object, float)  # downloaded_bytes, total_bytes, speed_bps
     sig_finished = Signal(bool, str, str)  # ok, local_path_or_empty, error_msg
 
     def __init__(self, info: ota.UpdateInfo, *, mirror_prefix: str = "", parent: Any = None) -> None:
