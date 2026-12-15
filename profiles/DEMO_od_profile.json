@@ -1,0 +1,180 @@
+{
+  "schema_version": 1,
+  "board_tag": "DEMO",
+  "board_name": "第三方通用 PMSM 演示固件 (Minimal C99 Slave)",
+  "fw_ver": "1.0.0",
+  "description": "面向外部固件开发者的最小参考业务字典，配套 firmware_integration/minimal_c_slave/ 使用。可作为模板复制后修改 board_tag 与 objects。",
+  "zones": [
+    {
+      "id": 2,
+      "name": "域2 · 电机与限幅参数",
+      "range": ["0x0200", "0x021E"]
+    },
+    {
+      "id": 3,
+      "name": "域3 · 环路增益参数",
+      "range": ["0x0300", "0x031E"]
+    },
+    {
+      "id": 4,
+      "name": "域4 · 自定义应用参数",
+      "range": ["0x0400", "0x041E"]
+    }
+  ],
+  "enums": {
+    "USER_WORK_MODE": {
+      "0": "0:NORMAL (正常模式)",
+      "1": "1:QUIET (静音低噪)",
+      "2": "2:BOOST (高动态)"
+    }
+  },
+  "objects": [
+    {
+      "addr": "0x0200",
+      "zone": 2,
+      "name": "LD_PU",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "unit": "PU",
+      "range": [0, 10],
+      "desc": "D 轴电感 (PU)"
+    },
+    {
+      "addr": "0x0202",
+      "zone": 2,
+      "name": "LQ_PU",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "unit": "PU",
+      "range": [0, 10],
+      "desc": "Q 轴电感 (PU)"
+    },
+    {
+      "addr": "0x0204",
+      "zone": 2,
+      "name": "FLUX_PU",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "unit": "PU",
+      "range": [0, 5],
+      "desc": "转子永磁磁链 (PU)"
+    },
+    {
+      "addr": "0x020A",
+      "zone": 2,
+      "name": "SPD_ACC_STEP",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "unit": "PU/s",
+      "range": [0.5, 100],
+      "role": "spd_acc",
+      "desc": "速度环加速速率 (PU/s)"
+    },
+    {
+      "addr": "0x020C",
+      "zone": 2,
+      "name": "SPD_DEC_STEP",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "unit": "PU/s",
+      "range": [0.5, 100],
+      "role": "spd_dec",
+      "desc": "速度环减速速率 (PU/s)"
+    },
+    {
+      "addr": "0x020E",
+      "zone": 2,
+      "name": "IQ_LIM_PU",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "unit": "PU",
+      "range": [0.05, 1.0],
+      "desc": "最大转矩电流限幅 (PU)"
+    },
+    {
+      "addr": "0x0300",
+      "zone": 3,
+      "name": "SPD_PI_KP",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "range": [0, 500],
+      "max_step": 20,
+      "when": { "spd_reg": ["PI"] },
+      "desc": "速度环 PI 比例增益 Kp"
+    },
+    {
+      "addr": "0x0302",
+      "zone": 3,
+      "name": "SPD_PI_KI",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "range": [0, 50],
+      "max_step": 5,
+      "when": { "spd_reg": ["PI"] },
+      "desc": "速度环 PI 积分增益 Ki"
+    },
+    {
+      "addr": "0x0304",
+      "zone": 3,
+      "name": "IQ_PI_KP",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "range": [0, 500],
+      "max_step": 20,
+      "desc": "Q 轴电流环 PI Kp"
+    },
+    {
+      "addr": "0x0306",
+      "zone": 3,
+      "name": "IQ_PI_KI",
+      "dtype": "Q16",
+      "access": "RW",
+      "stop_only": true,
+      "nvm": true,
+      "range": [0, 50],
+      "max_step": 5,
+      "desc": "Q 轴电流环 PI Ki"
+    },
+    {
+      "addr": "0x0400",
+      "zone": 4,
+      "name": "USER_WORK_MODE",
+      "dtype": "ENUM",
+      "access": "RW",
+      "stop_only": false,
+      "nvm": true,
+      "enum": "USER_WORK_MODE",
+      "desc": "示例自定义枚举参数：工作模式（运行期可改）"
+    },
+    {
+      "addr": "0x0402",
+      "zone": 4,
+      "name": "USER_TIMEOUT_MS",
+      "dtype": "U32",
+      "access": "RW",
+      "stop_only": false,
+      "nvm": true,
+      "unit": "ms",
+      "range": [100, 60000],
+      "desc": "示例自定义整数参数：通信看门狗超时 (ms)"
+    }
+  ]
+}

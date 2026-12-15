@@ -1,0 +1,35 @@
+PMSM Workbench
+Copyright 2026 fatirzainakbar-afk
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file in the root of this repository for the full text.
+
+================================================================================
+Third-Party Open Source Software Notices
+================================================================================
+
+Binary distributions of PMSM Workbench bundle or dynamically link against the
+following open-source libraries, each governed by its own license terms:
+
+1. PySide6-Essentials / Qt 6
+   License : GNU Lesser General Public License v3.0 (LGPL-3.0-only)
+   Website : https://www.qt.io/
+   Notice  : Distributed as dynamically linked shared libraries inside the
+             application bundle (--onedir), allowing users to replace the
+             bundled Qt / PySide6 libraries in compliance with LGPL-3.0.
+
+2. pyqtgraph
+   License : MIT License
+   Website : https://www.pyqtgraph.org/
+
+3. NumPy
+   License : BSD-3-Clause License
+   Website : https://numpy.org/
+
+4. pySerial
+   License : BSD-3-Clause License
+   Website : https://github.com/pyserial/pyserial
+
+5. pymodbus
+   License : BSD-3-Clause License
+   Website : https://github.com/pymodbus-dev/pymodbus

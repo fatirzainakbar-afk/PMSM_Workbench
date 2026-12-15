@@ -1,0 +1,247 @@
+name: Release Cross-Platform Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "可选：手动运行时的发布标签（留空则仅产出构建产物，不创建 Release）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  build-macos:
+    name: Build macOS (arm64 DMG)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: packaging/requirements.txt
+
+      - name: Install runtime and PyInstaller dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r packaging/requirements.txt pyinstaller
+
+      - name: Run offline protocol & profile self-test
+        run: python app/pmsm_cli.py self-test
+
+      - name: Verify app version matches tag (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          APP_VER="$(python -c 'import sys; sys.path.insert(0, "app"); import _app_paths as ap; print(ap.APP_VERSION)')"
+          if [ "$TAG_VER" != "$APP_VER" ]; then
+            echo "Error: Git tag v$TAG_VER does not match app/_app_paths.py APP_VERSION=$APP_VER"
+            exit 1
+          fi
+
+      - name: Build macOS .app & .dmg
+        run: python packaging/build_app.py --out-dir dist_release
+
+      - name: Smoke test frozen macOS app binary
+        run: |
+          python - <<'PY'
+          import subprocess, time
+          p = subprocess.Popen(
+              ["dist_release/dist/PMSM Workbench.app/Contents/MacOS/PMSM Workbench"],
+              env={"QT_QPA_PLATFORM": "offscreen", "HOME": "/tmp/wb_ci_home", "PATH": "/usr/bin:/bin"},
+          )
+          time.sleep(3)
+          assert p.poll() is None, f"App exited early with rc={p.returncode}"
+          p.terminate()
+          p.communicate(timeout=5)
+          print("MACOS_FROZEN_SMOKE_PASS")
+          PY
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist_release/*.dmg
+            dist_release/manifest-*.json
+
+  build-windows:
+    name: Build Windows (x64 Setup.exe + Portable ZIP)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: packaging/requirements.txt
+
+      - name: Install runtime and PyInstaller dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r packaging/requirements.txt pyinstaller
+
+      - name: Run offline protocol & profile self-test
+        run: python app/pmsm_cli.py self-test
+
+      - name: Verify app version matches tag (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = $env:GITHUB_REF_NAME.TrimStart('v')
+          $appVer = (python -c 'import sys; sys.path.insert(0, "app"); import _app_paths as ap; print(ap.APP_VERSION)').Trim()
+          if ($tagVer -ne $appVer) {
+            Write-Error "Git tag v$tagVer does not match app/_app_paths.py APP_VERSION=$appVer"
+            exit 1
+          }
+
+      - name: Build Windows Setup.exe & Portable .zip
+        run: python packaging/build_app.py --out-dir dist_release
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist_release/*.exe
+            dist_release/*.zip
+            dist_release/manifest-*.json
+
+  publish-release:
+    name: Merge OTA Manifest & Publish Release
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (for release notes)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_stage
+          merge-multiple: true
+
+      - name: Merge unified release_manifest.json for OTA
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          stage = Path("release_stage")
+          manifests = sorted(stage.glob("manifest-*.json"))
+          repo = os.environ.get("REPO", "")
+          tag = os.environ.get("TAG", "").strip()
+
+          # 自动提取自上一个标签以来的提交摘要作为软件内 OTA 更新说明
+          notes = ""
+          try:
+              prev = subprocess.run(
+                  ["git", "describe", "--tags", "--abbrev=0", "HEAD^"],
+                  capture_output=True,
+                  text=True,
+              )
+              if prev.returncode == 0 and prev.stdout.strip():
+                  rng = f"{prev.stdout.strip()}..HEAD"
+                  log_res = subprocess.run(
+                      ["git", "log", rng, "--pretty=format:- %s"],
+                      capture_output=True,
+                      text=True,
+                  )
+              else:
+                  log_res = subprocess.run(
+                      ["git", "log", "-n", "10", "--pretty=format:- %s"],
+                      capture_output=True,
+                      text=True,
+                  )
+              if log_res.returncode == 0:
+                  notes = log_res.stdout.strip()
+          except Exception:
+              notes = ""
+
+          platforms = {}
+          app_name = "PMSM Workbench"
+          version = "0.0.0"
+          for mp in manifests:
+              data = json.loads(mp.read_text(encoding="utf-8"))
+              app_name = data.get("app_name", app_name)
+              version = data.get("version", version)
+              pkey = f"{data['platform']}-{data['arch']}"
+              enriched = []
+              for item in data.get("artifacts", []):
+                  entry = dict(item)
+                  if repo and tag:
+                      entry["download_url"] = (
+                          f"https://github.com/{repo}/releases/download/{tag}/{item['artifact']}"
+                      )
+                  enriched.append(entry)
+              platforms[pkey] = {
+                  "platform": data["platform"],
+                  "arch": data["arch"],
+                  "built_at": data.get("built_at", ""),
+                  "artifacts": enriched,
+              }
+
+          merged = {
+              "schema_version": 1,
+              "app_name": app_name,
+              "version": version,
+              "tag": tag or f"v{version}",
+              "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": notes,
+              "release_page_url": (
+                  f"https://github.com/{repo}/releases/tag/{tag or ('v' + version)}"
+                  if repo
+                  else ""
+              ),
+              "platforms": platforms,
+          }
+          (stage / "release_manifest.json").write_text(
+              json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+          for mp in manifests:
+              mp.unlink()
+          print(json.dumps(merged, indent=2, ensure_ascii=False))
+          PY
+
+      - name: Upload merged release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pmsm-workbench-release-bundle
+          path: release_stage/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          name: PMSM Workbench ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          generate_release_notes: true
+          files: |
+            release_stage/*.dmg
+            release_stage/*.exe
+            release_stage/*.zip
+            release_stage/release_manifest.json

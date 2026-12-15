@@ -1,0 +1,26 @@
+# PMSM Workbench Git 忽略配置
+
+# Python 运行与虚拟环境缓存
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# 打包与测试临时产物
+build/
+dist/
+dist_release/
+release_stage/
+*.spec.bak
+
+# 宿主端 C 自测二进制
+test_minimal_slave
+*.o
+*.dSYM/
+
+# 操作系统与编辑器临时文件
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+*~

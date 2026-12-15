@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""
+PMSM Workbench — 公共 UI 安全、通道门控与权威确认控件
+====================================================
+  - LINK_NONE / LINK_CMD / LINK_DATA / LINK_LOG + LinkGateManager
+      : 按通信通道位掩码统一声明式门控任意部件，未建链或热拔出瞬间自动置灰锁死
+  - NoWheelFilter        : 全局屏蔽 QComboBox / QAbstractSpinBox / QSlider 滚轮误改值
+                           （示波器横纵轴缩放与滚动条完全不受影响）
+  - EnterCommitSpinBox   : 仅按 Enter 回车触发提交的浮点输入框（失焦绝不误发命令）
+  - DeviceBoundCombo / DeviceBoundSpinBox / DeviceBoundSlider
+      : 通用「先请求、看回执、再更新 (Request → Ack → Commit)」设备绑定控件，
+        内部维护板卡权威确认值 `_confirmed_val`，拒绝/断线天然保持原值，且在编辑/展开/拖动期间免疫后台轮询抢焦
+  - diagnose_write_rejection : 结合 Modbus 异常码、目标寄存器与当前电机态生成精准中文拒写原因
+  - decode_caps_summary  : 将 0x0012 CAPS 能力掩码整理为紧凑可读硬件/模式/保护摘要
+"""
+
+# pyright: reportMissingParameterType=false, reportUnknownParameterType=false, reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import sys
+from typing import Any, Callable
+
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtGui import QFocusEvent, QKeyEvent
+from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QDoubleSpinBox, QSlider, QWidget
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import _modbus_core as mt  # noqa: E402
+import _od_profile as op  # noqa: E402
+import _telem_proto as tp  # noqa: E402
+from workbench.theme import current_theme  # noqa: E402
+
+# -----------------------------------------------------------------------------
+# 通信通道位掩码与统一声明式门控 (LinkGate)
+# -----------------------------------------------------------------------------
+LINK_NONE: int = 0
+LINK_CMD: int = 1 << 0   # Modbus RTU 主控命令通道 (唯一写板卡通道)
+LINK_DATA: int = 1 << 1  # USB-CDC 高频遥测数据通道 (单向接收)
+LINK_LOG: int = 1 << 2   # Debug UART 只读日志通道 (单向接收)
+
+_LINK_NAMES: tuple[tuple[int, str], ...] = (
+    (LINK_CMD, "CMD (Modbus)"),
+    (LINK_DATA, "DATA (USB遥测)"),
+    (LINK_LOG, "LOG (只读日志)"),
+)
+
+
+def format_missing_links(active_mask: int, required_mask: int) -> str:
+    """将缺失的通信通道位掩码格式化为清晰中文提示。"""
+    missing = required_mask & ~active_mask
+    if missing == 0:
+        return ""
+    names = [label for bit, label in _LINK_NAMES if missing & bit]
+    return "需先连接 " + " 与 ".join(names) + " 串口"
+
+
+@dataclass
+class _LinkBinding:
+    widget: QWidget
+    required: int
+    active_tooltip: str
+
+
+class LinkGateManager:
+    """按通信通道位掩码统一门控全软件设备相关控件与子面板。"""
+
+    def __init__(self) -> None:
+        self._bindings: list[_LinkBinding] = []
+        self._callbacks: list[Callable[[int], None]] = []
+        self._active_mask: int = LINK_NONE
+
+    @property
+    def active_mask(self) -> int:
+        return self._active_mask
+
+    def bind(self, widget: QWidget, required: int, *, active_tooltip: str | None = None) -> None:
+        tip = widget.toolTip() if active_tooltip is None else active_tooltip
+        self._bindings.append(_LinkBinding(widget=widget, required=required, active_tooltip=tip))
+        self._apply_one(self._bindings[-1], self._active_mask)
+
+    def bind_callback(self, callback: Callable[[int], None]) -> None:
+        self._callbacks.append(callback)
+        callback(self._active_mask)
+
+    def update(self, active_mask: int) -> None:
+        self._active_mask = int(active_mask)
+        for b in self._bindings:
+            self._apply_one(b, self._active_mask)
+        for cb in self._callbacks:
+            cb(self._active_mask)
+
+    @staticmethod
+    def _apply_one(b: _LinkBinding, active_mask: int) -> None:
+        ready = (active_mask & b.required) == b.required
+        b.widget.setEnabled(ready)
+        if ready:
+            b.widget.setToolTip(b.active_tooltip)
+        else:
+            b.widget.setToolTip(format_missing_links(active_mask, b.required))
+
+
+# -----------------------------------------------------------------------------
+# 全局滚轮保护与通用权威确认控件 (Request -> Ack -> Commit)
+# -----------------------------------------------------------------------------
+class NoWheelFilter(QObject):
+    """全局事件过滤器：拦截所有下拉框、数值框与滑块的滚轮事件，防止 macOS 触控板误触改参/发令。"""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel and isinstance(watched, (QComboBox, QAbstractSpinBox, QSlider)):
+            event.ignore()
+            return True
+        return super().eventFilter(watched, event)
+
+
+class DeviceBoundCombo(QComboBox):
+    """
+    权威确认型下拉框 (Request -> Ack -> Commit)：
+      - 内部只保存经板卡同步或写回执确认的 `_confirmed_data`；
+      - 用户选中某项后先保持原确认显示，发令等待固件 ACK，仅 ACK 成功才真正切换显示；
+      - 下拉菜单展开期间自动免疫后台轮询刷新。
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._confirmed_data: Any = None
+        self._has_confirmed: bool = False
+        self._commit_fn: Callable[[Any, str], bool] | None = None
+        self.activated.connect(self._on_user_activated)
+
+    def set_commit_handler(self, fn: Callable[[Any, str], bool]) -> None:
+        self._commit_fn = fn
+
+    def confirmed_data(self) -> Any:
+        return self._confirmed_data
+
+    def _select_data_silently(self, data: Any) -> bool:
+        idx = self.findData(data)
+        if idx < 0:
+            return False
+        self.blockSignals(True)
+        self.setCurrentIndex(idx)
+        self.blockSignals(False)
+        return True
+
+    def sync_confirmed(self, data: Any, *, force: bool = False) -> bool:
+        """同步板卡权威确认值到界面（下拉菜单正展开时跳过防抢焦）。"""
+        if not force and self.view().isVisible():
+            return False
+        if self._select_data_silently(data):
+            self._confirmed_data = data
+            self._has_confirmed = True
+            return True
+        return False
+
+    def _on_user_activated(self, idx: int) -> None:
+        if idx < 0:
+            return
+        proposed_data = self.itemData(idx)
+        proposed_text = self.itemText(idx)
+        if self._commit_fn is None:
+            self._confirmed_data = proposed_data
+            self._has_confirmed = True
+            return
+
+        # 先守住原确认显示，绝不在固件 ACK 前抢跑变脸
+        if self._has_confirmed:
+            self._select_data_silently(self._confirmed_data)
+
+        ok = bool(self._commit_fn(proposed_data, proposed_text))
+        if ok:
+            self._confirmed_data = proposed_data
+            self._has_confirmed = True
+            self._select_data_silently(proposed_data)
+        elif self._has_confirmed:
+            self._select_data_silently(self._confirmed_data)
+
+
+class EnterCommitSpinBox(QDoubleSpinBox):
+    """仅在用户明确按 Enter/Return 时发射提交信号的浮点输入框（编辑中途与失焦绝不自动发波）。"""
+
+    sig_commit = Signal(float)
+
+    def event(self, ev: QEvent) -> bool:
+        if ev.type() == QEvent.Type.ShortcutOverride and isinstance(ev, QKeyEvent) and ev.key() == Qt.Key.Key_Escape:
+            ev.accept()
+            return True
+        return super().event(ev)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.interpretText()
+            self.sig_commit.emit(float(self.value()))
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class DeviceBoundSpinBox(EnterCommitSpinBox):
+    """
+    权威确认型浮点输入框 (Request -> Ack -> Commit + 编辑防抢焦)：
+      - 键入草稿时边框高亮琥珀色，后台轮询绝不覆盖；
+      - 按 Enter 发令，仅固件 ACK 才更新 `_confirmed_val` 并转回常态；
+      - 被拒、按 Esc 或未按 Enter 失焦时自动恢复 `_confirmed_val`，绝不残留假值。
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._confirmed_val: float | None = None
+        self._dirty: bool = False
+        self._syncing: bool = False
+        self._commit_fn: Callable[[float], bool] | None = None
+        self.lineEdit().textEdited.connect(self._on_text_edited)
+
+    def set_commit_handler(self, fn: Callable[[float], bool]) -> None:
+        self._commit_fn = fn
+
+    def confirmed_value(self) -> float | None:
+        return self._confirmed_val
+
+    def is_editing(self) -> bool:
+        return self.hasFocus() or self._dirty
+
+    def _set_draft_visual(self, dirty: bool) -> None:
+        self._dirty = dirty
+        if dirty:
+            t = current_theme()
+            self.setStyleSheet(
+                f"QDoubleSpinBox {{ border: 1px solid {t.od_dirty_border}; background-color: {t.od_dirty_bg}; color: {t.od_dirty_fg}; }}"
+            )
+        else:
+            self.setStyleSheet("")
+
+    def _on_text_edited(self, _txt: str) -> None:
+        if not self._syncing:
+            self._set_draft_visual(True)
+
+    def stepBy(self, steps: int) -> None:
+        super().stepBy(steps)
+        if not self._syncing:
+            self._set_draft_visual(True)
+
+    def _restore_confirmed_display(self) -> None:
+        if self._confirmed_val is not None:
+            self._syncing = True
+            self.blockSignals(True)
+            self.setValue(max(self.minimum(), min(self.maximum(), self._confirmed_val)))
+            self.blockSignals(False)
+            self._syncing = False
+        self._set_draft_visual(False)
+
+    def sync_confirmed(self, val: float, *, force: bool = False) -> bool:
+        """同步板卡权威确认值（聚焦编辑或存在未提交草稿时自动让步）。"""
+        if not force and (self.hasFocus() or self._dirty):
+            return False
+        clamped = max(self.minimum(), min(self.maximum(), float(val)))
+        self._confirmed_val = clamped
+        self._syncing = True
+        self.blockSignals(True)
+        self.setValue(clamped)
+        self.blockSignals(False)
+        self._syncing = False
+        self._set_draft_visual(False)
+        return True
+
+    def event(self, ev: QEvent) -> bool:
+        if ev.type() == QEvent.Type.ShortcutOverride and isinstance(ev, QKeyEvent) and ev.key() == Qt.Key.Key_Escape:
+            ev.accept()
+            return True
+        return super().event(ev)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self._restore_confirmed_display()
+            self.clearFocus()
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.interpretText()
+            proposed = float(self.value())
+            if self._commit_fn is None:
+                self._confirmed_val = proposed
+                self._set_draft_visual(False)
+                self.sig_commit.emit(proposed)
+                event.accept()
+                return
+            self._restore_confirmed_display()
+            ok = bool(self._commit_fn(proposed))
+            if ok:
+                self.sync_confirmed(proposed, force=True)
+            else:
+                self._restore_confirmed_display()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        super().focusOutEvent(event)
+        if self._dirty:
+            self._restore_confirmed_display()
+
+
+class DeviceBoundSlider(QSlider):
+    """
+    权威确认型滑块 (拖动预览 -> 松手 Request -> Ack -> Commit)：
+      - 拖动中通过 `preview_fn` 预览数值，绝不发令且免疫后台轮询；
+      - 松手发令，仅固件 ACK 才固定在新位置，否则立即弹回 `_confirmed_val`。
+    """
+
+    def __init__(self, orientation: Qt.Orientation = Qt.Orientation.Horizontal, parent: QWidget | None = None) -> None:
+        super().__init__(orientation, parent)
+        self._confirmed_val: int | None = None
+        self._commit_fn: Callable[[int], bool] | None = None
+        self._preview_fn: Callable[[int], None] | None = None
+        self._revert_fn: Callable[[int], None] | None = None
+        self.valueChanged.connect(self._on_value_changed)
+        self.sliderReleased.connect(self._on_slider_released)
+
+    def set_handlers(
+        self,
+        *,
+        commit: Callable[[int], bool],
+        preview: Callable[[int], None] | None = None,
+        revert: Callable[[int], None] | None = None,
+    ) -> None:
+        self._commit_fn = commit
+        self._preview_fn = preview
+        self._revert_fn = revert
+
+    def sync_confirmed(self, val: int, *, force: bool = False) -> bool:
+        if not force and self.isSliderDown():
+            return False
+        clamped = max(self.minimum(), min(self.maximum(), int(val)))
+        self._confirmed_val = clamped
+        self.blockSignals(True)
+        self.setValue(clamped)
+        self.blockSignals(False)
+        return True
+
+    def _on_value_changed(self, val: int) -> None:
+        if self.isSliderDown() and self._preview_fn is not None:
+            self._preview_fn(val)
+
+    def _on_slider_released(self) -> None:
+        proposed = int(self.value())
+        if self._commit_fn is None:
+            self._confirmed_val = proposed
+            return
+        if self._confirmed_val is not None:
+            self.blockSignals(True)
+            self.setValue(self._confirmed_val)
+            self.blockSignals(False)
+        ok = bool(self._commit_fn(proposed))
+        if ok:
+            self.sync_confirmed(proposed, force=True)
+        elif self._confirmed_val is not None:
+            self.sync_confirmed(self._confirmed_val, force=True)
+            if self._revert_fn is not None:
+                self._revert_fn(self._confirmed_val)
+
+
+def is_fixed_core_addr(addr: int) -> bool:
+    """判断地址是否落入 SDK 固定核心保留区间 (0x0000..0x0018 / 0x0100..0x011E / 0xFE00..0xFFFF)。"""
+    return any(lo <= addr <= hi for lo, hi, _ in op.FIXED_RESERVED_RANGES)
+
+
+def diagnose_write_rejection(
+    addr: int,
+    exc_code: int | None,
+    raw_msg: str,
+    *,
+    state: int | None = None,
+    quiescent: int | None = None,
+    fault: int | None = None,
+    reg_name: str | None = None,
+    profile: Any = None,
+) -> str:
+    """将 Modbus 写失败原因翻译为清晰可执行的中文诊断说明（优先按当前板卡外部描述文件解析业务寄存器）。"""
+    in_core = is_fixed_core_addr(addr)
+    prof_obj = profile.find_by_addr(addr) if (profile is not None and hasattr(profile, "find_by_addr")) else None
+    core_meta = mt.REG_BY_ADDR.get(addr) if in_core else None
+    fallback_meta = mt.REG_BY_ADDR.get(addr) if (profile is None and core_meta is None) else None
+
+    eff_name = (
+        reg_name
+        or (prof_obj.name if prof_obj is not None else None)
+        or (core_meta.name if core_meta is not None else None)
+        or (fallback_meta.name if fallback_meta is not None else None)
+    )
+    reg_label = f"{eff_name} (0x{addr:04X})" if eff_name else f"0x{addr:04X}"
+    eff_zone = (
+        prof_obj.zone
+        if prof_obj is not None
+        else (core_meta.zone if core_meta is not None else (fallback_meta.zone if fallback_meta is not None else None))
+    )
+    eff_zone_label = (
+        profile.zone_name(eff_zone)
+        if (profile is not None and eff_zone is not None and hasattr(profile, "zone_name"))
+        else (f"域 {eff_zone}" if eff_zone is not None else None)
+    )
+    eff_role = prof_obj.role if prof_obj is not None else None
+    eff_dtype = prof_obj.dtype if prof_obj is not None else (fallback_meta.fmt if fallback_meta is not None else None)
+    eff_when = prof_obj.when if prof_obj is not None else None
+    eff_stop_only = (
+        bool(prof_obj.stop_only)
+        if prof_obj is not None
+        else (eff_zone in (2, 3) if eff_zone is not None else False)
+    )
+    eff_has_step = (
+        (prof_obj.max_step is not None)
+        if prof_obj is not None
+        else (eff_zone == 3 and addr != mt.REG_SPD_SYNC_MODE)
+    )
+    st_name = tp.MAIN_STATE_NAMES.get(state, str(state)) if state is not None else "未知"
+
+    if exc_code == 0x04:
+        return (
+            f"写入 {reg_label} 被固件拒绝 (异常 0x04 从机故障/锁定)。\n\n"
+            f"可能原因：① 协议安全锁处于 LOCKED / FROZEN 状态；② 底层外设或句柄未就绪。\n"
+            f"处理：若已加锁，请在下方 Modbus CLI 输入 unlock 解锁后再试。"
+        )
+
+    if exc_code == 0x03:
+        if addr == mt.REG_SPD_TARGET:
+            return (
+                f"设置速度目标 ({reg_label}) 被固件拒绝 (异常 0x03 非法数据值)。\n\n"
+                f"原因：目标转速幅值超出固件 [SpdMin_pu, SpdMax_pu] 合法区间"
+                f"（当 SpdMin_pu > 0 时，写 0 与低于下限的低速给定均被拒绝）。\n"
+                f"处理：请输入绝对值不小于最低转速下限的目标值；若需停机请点击「■ 停机」。"
+            )
+        if eff_role == "hall_cw_seq" or eff_dtype == "HALLSEQ" or (profile is None and addr == mt.REG_HALL_CW_SEQ):
+            return (
+                f"写入霍尔相序 ({reg_label}) 被固件拒绝 (异常 0x03 非法数据值)。\n\n"
+                f"原因：相序编码格式非法（须为 6 个互异且位于 1..6 的有效扇区码）。"
+            )
+        if addr == mt.REG_SYS_CMD:
+            return (
+                f"执行系统命令 ({reg_label}) 被固件拒绝 (异常 0x03 非法魔数)。\n\n"
+                f"原因：命令魔数不匹配（仅受理 NVM 存盘 0xA55A0001 / 软复位 0xA55A0002 / ABS 置零 0xA55Bxxxx）。"
+            )
+        if eff_has_step or (eff_zone == 3 and eff_role != "spd_sync_mode" and eff_dtype != "ENUM"):
+            hints: list[str] = []
+            if prof_obj is not None and prof_obj.val_range is not None:
+                lo, hi = prof_obj.val_range
+                hints.append(f"合法范围 [{lo:g}, {hi:g}]")
+            if prof_obj is not None and prof_obj.max_step is not None:
+                hints.append(f"单次最大变化步长 {prof_obj.max_step:g}")
+            extra = f"（{'，'.join(hints)}）" if hints else ""
+            return (
+                f"写入环路增益 ({reg_label}) 被固件拒绝 (异常 0x03 非法数据值)。\n\n"
+                f"原因：写入数值超出该增益合法上下限，或单次变化幅度超过安全步长上限 (MaxStep){extra}。"
+            )
+        range_hint = ""
+        if prof_obj is not None and prof_obj.val_range is not None:
+            lo, hi = prof_obj.val_range
+            range_hint = f"（声明合法范围 [{lo:g}, {hi:g}]）"
+        return (
+            f"写入 {reg_label} 被固件拒绝 (异常 0x03 非法数据值)。\n\n"
+            f"原因：写入数值超出该寄存器合法范围、枚举无效或单次变化步长超限{range_hint}。"
+        )
+
+    if exc_code == 0x06:
+        if addr == mt.REG_RUN_CMD:
+            if state == 7 or (fault is not None and fault != 0):
+                return (
+                    f"使能电机 ({reg_label}) 被固件拒绝 (异常 0x06 当前状态拒绝)。\n\n"
+                    f"原因：系统处于故障态 ({st_name}, FAULT=0x{fault or 0:X})，禁止启动。\n"
+                    f"处理：排除故障原因并待冷却完成后点击「清故障」。"
+                )
+            return (
+                f"使能电机 ({reg_label}) 被固件拒绝 (异常 0x06 当前状态拒绝)。\n\n"
+                f"原因：速度模式下当前目标转速未满足固件最低转速下限（如上电或故障复位后 SPD_TARGET 仍为 0）。\n"
+                f"处理：请先下发一个有效的目标转速（如 +0.30 PU），再点击「▶ 使能」。"
+            )
+        if addr == mt.REG_FAULT_CLR:
+            if fault == 0 and state != 7:
+                return (
+                    f"清故障 ({reg_label}) 未执行 (异常 0x06 当前状态拒绝)。\n\n"
+                    f"原因：当前无故障锁存（状态={st_name}，FAULT=0x0），固件仅在可复位 FAULT 态受理清故障。"
+                )
+            return (
+                f"清故障 ({reg_label}) 被固件拒绝 (异常 0x06 当前状态拒绝)。\n\n"
+                f"原因：故障冷却锁定期尚未结束，或母线/硬件故障条件仍未解除。"
+            )
+        if addr == mt.REG_CTRL_MODE:
+            return (
+                f"切换控制模式 ({reg_label}) 未生效 (异常 0x06 当前状态拒绝)。\n\n"
+                f"原因：电机当前处于 {st_name} 运行/过渡态，固件禁止在线切换控制模式。\n"
+                f"处理：请先点击「■ 停机」待进入 READY 态后再切换。"
+            )
+        if addr == mt.REG_SYS_CMD:
+            return (
+                f"执行系统命令 ({reg_label}) 被固件拒绝 (异常 0x06 当前状态拒绝)。\n\n"
+                f"原因：电机当前处于 {st_name} 非静止/运行态（QUIESCENT={quiescent}）或 NVM 写盘正忙。\n"
+                f"处理：请先点击「■ 停机」待进入 READY 且 QUIESCENT=1 后再试。"
+            )
+        if not in_core and (eff_stop_only or (eff_zone is not None and eff_zone >= 2)):
+            zone_desc = eff_zone_label or "业务配置域"
+            return (
+                f"写入参数 {reg_label} 被固件拒绝 (异常 0x06 当前状态拒绝)。\n\n"
+                f"原因：电机当前处于 {st_name} 非可编辑态（QUIESCENT={quiescent}），"
+                f"固件禁止运行中修改 {zone_desc} 停机受限参数。\n"
+                f"处理：请先点击「■ 停机」待进入 READY 态后再写入。"
+            )
+        return (
+            f"写入 {reg_label} 被固件拒绝 (异常 0x06 设备忙/状态拦截)。\n\n"
+            f"原因：当前电机状态 ({st_name}) 或后台任务忙，暂不允许执行该操作。"
+        )
+
+    if exc_code == 0x02:
+        if addr == mt.REG_CTRL_MODE:
+            return (
+                f"切换控制模式 ({reg_label}) 被固件拒绝 (异常 0x02 不支持/无权限)。\n\n"
+                f"原因：目标控制模式不在当前固件冻结能力掩码支持范围内。"
+            )
+        if prof_obj is not None and not prof_obj.writable:
+            return (
+                f"写入 {reg_label} 被固件拒绝 (异常 0x02 只读寄存器)。\n\n"
+                f"原因：该寄存器为只读 (RO) 项，不允许外部写入。"
+            )
+        is_sensor_gated = (
+            (eff_when is not None and "sensor" in eff_when)
+            or (eff_role in ("sensor_offset", "sensor_invert", "hall_cw_seq", "spd_sync_mode"))
+            or (profile is None and addr in (mt.REG_SENSOR_OFFSET, mt.REG_SENSOR_INVERT, mt.REG_HALL_CW_SEQ, mt.REG_SPD_SYNC_MODE))
+        )
+        if is_sensor_gated:
+            return (
+                f"访问 {reg_label} 被固件拒绝 (异常 0x02 分支未激活/只读)。\n\n"
+                f"原因：当前固件编译冻结的传感器类型不支持修改该寄存器。"
+            )
+        is_reg_branch_gated = (
+            (eff_when is not None and ("spd_reg" in eff_when or "pos_reg" in eff_when))
+            or (profile is None and eff_zone == 3)
+        )
+        if is_reg_branch_gated:
+            return (
+                f"写入环路增益 {reg_label} 被固件拒绝 (异常 0x02 分支未激活)。\n\n"
+                f"原因：该调节器算法分支未激活（例如速度环为 LSEF 时禁止访问 PI 增益，为 PI 时禁止访问 LSEF 增益）。"
+            )
+        if addr in (mt.REG_TELEM_GROUP, mt.REG_TELEM_DIV):
+            return (
+                f"设置遥测配置 {reg_label} 被固件拒绝 (异常 0x02 未启用)。\n\n"
+                f"原因：当前固件未开启开发者高频遥测旁路 (APP_DEV_TELEM_ENABLE=0)。"
+            )
+        return f"写入 {reg_label} 被固件拒绝 (异常 0x02 非法地址/只读/未激活)：寄存器未映射、只读或当前分支未激活。"
+
+    return f"写入 {reg_label} 通信失败：{raw_msg or '超时或串口断开'}。\n\n请检查 CMD 串口连接与板卡供电。"
+
+
+def decode_caps_summary(caps: int) -> str:
+    """将 0x0012 CAPS 掩码归纳为适合 1 行展示的紧凑硬件/模式/保护摘要。"""
+    hw: list[str] = []
+    if caps & (1 << 0):
+        hw.append("相电流")
+    if caps & (1 << 2):
+        hw.append("温度")
+    if caps & (1 << 5):
+        hw.append("电子刹车")
+    if caps & (1 << 3):
+        hw.append("硬件故障输入")
+
+    modes = [name for bit, name in ((17, "VF"), (18, "LOCK"), (19, "VOLT"), (20, "TRQ"), (21, "VEL"), (22, "POS")) if caps & (1 << bit)]
+    prot = [name for bit, name in ((25, "OC"), (26, "STALL"), (27, "OT")) if caps & (1 << bit)]
+
+    parts: list[str] = []
+    if hw:
+        parts.append("硬件:" + "/".join(hw))
+    if modes:
+        parts.append("模式:" + ("全模式" if len(modes) == 6 else "/".join(modes)))
+    if prot:
+        parts.append("保护:" + "/".join(prot))
+    return "  ·  ".join(parts) if parts else f"0x{caps:08X}"

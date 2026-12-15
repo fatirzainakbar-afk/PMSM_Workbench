@@ -1,0 +1,7 @@
+# PMSM Workbench 独立桌面软件最小运行依赖（macOS & Windows 通用）
+# 打包构建环境额外安装：pip install pyinstaller>=6.10
+PySide6-Essentials>=6.7
+pyqtgraph>=0.13.7
+numpy>=1.26
+pyserial>=3.5
+pymodbus>=3.7
