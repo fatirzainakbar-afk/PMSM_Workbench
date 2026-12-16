@@ -495,6 +495,9 @@ class ChannelBarController(QGroupBox):
         st_name = tp.MAIN_STATE_NAMES.get(sample.state, str(sample.state))
         self.lbl_st_state.setText(f"STATE: {st_name}")
         self.lbl_st_fault.setText(f"FAULT: 0x{sample.fault:X}")
+        self.lbl_st_fault.setToolTip(
+            f"故障位详情: {mt.decode_fault_bits(sample.fault)}" if sample.fault != 0 else "无锁存故障"
+        )
         self.lbl_st_vbus.setText(f"Vbus: {sample.vbus_pu:.3f} PU")
         self.lbl_st_temp.setText(f"Temp: {sample.temp_c:.1f}°C")
         self.lbl_st_spd.setText(f"Spd: {sample.spd_pu:+.4f} PU")
@@ -508,6 +511,7 @@ class ChannelBarController(QGroupBox):
         self.refresh_identity_header(None, None)
         self.lbl_st_state.setText("STATE: —")
         self.lbl_st_fault.setText("FAULT: —")
+        self.lbl_st_fault.setToolTip("")
         self.lbl_st_vbus.setText("Vbus: —")
         self.lbl_st_temp.setText("Temp: —")
         self.lbl_st_spd.setText("Spd: —")

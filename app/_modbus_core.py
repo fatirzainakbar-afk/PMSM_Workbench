@@ -382,6 +382,8 @@ FAULT_BIT_NAMES: dict[int, str] = {
     14: "CALIB_FAILED",
     15: "FAST_TIMEOUT",
     16: "OBSERVER_DIV",
+    17: "OVER_SPEED",
+    18: "RUNAWAY",
 }
 
 VALID_FAULT_MASK: int = sum(1 << bit for bit in FAULT_BIT_NAMES)
