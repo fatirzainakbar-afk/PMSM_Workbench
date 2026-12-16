@@ -76,6 +76,34 @@ def _find_iscc() -> str | None:
     return None
 
 
+def _ensure_rtt_bridge_binary(*, skip_build: bool = False) -> Path | None:
+    """定位或自动编译内置高速 Rust SWD RTT 桥接二进制 (`pmsm-rtt-bridge[.exe]`)。"""
+    exe_name = "pmsm-rtt-bridge.exe" if sys.platform == "win32" else "pmsm-rtt-bridge"
+    manifest = REPO_ROOT / "rtt_bridge" / "Cargo.toml"
+    release_bin = REPO_ROOT / "rtt_bridge" / "target" / "release" / exe_name
+    if not manifest.is_file():
+        return release_bin if release_bin.is_file() else None
+    if skip_build:
+        return release_bin if release_bin.is_file() else None
+
+    cargo = shutil.which("cargo")
+    if not cargo:
+        cand = Path.home() / ".cargo" / "bin" / ("cargo.exe" if sys.platform == "win32" else "cargo")
+        if cand.is_file():
+            cargo = str(cand)
+    if cargo:
+        print("  + 编译内置高速 Rust SWD RTT 桥接器 (pmsm-rtt-bridge)...")
+        subprocess.run(
+            [cargo, "build", "--release", "--manifest-path", str(manifest)],
+            check=True,
+        )
+    elif release_bin.is_file():
+        print(f"  + 复用已有 RTT 桥接二进制: {release_bin}")
+    else:
+        print("[WARN] 未检测到 cargo 且无预编译 pmsm-rtt-bridge，打包产物将不包含内置 SWD RTT 桥。")
+    return release_bin if release_bin.is_file() else None
+
+
 def _collect_profiles(stage_dir: Path, extra_profiles: list[Path], *, no_default_profiles: bool) -> list[Path]:
     """收集仓库 `profiles/*.json` 与用户通过 `--profile` 显式传入的字典并做严格校验。"""
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -237,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-dmg", action="store_true", help="macOS 下仅输出 .zip 而不生成 .dmg")
     parser.add_argument("--no-installer", action="store_true", help="Windows 下跳过 Inno Setup 仅输出便携 .zip")
     parser.add_argument("--skip-archive", action="store_true", help="仅生成解包目录/.app，不压缩分发包")
+    parser.add_argument("--skip-rtt-build", action="store_true", help="跳过重新编译 rtt_bridge（若已有 release 产物仍自动打入）")
     args = parser.parse_args(argv)
 
     if importlib.util.find_spec("PyInstaller") is None:
@@ -268,6 +297,10 @@ def main(argv: list[str] | None = None) -> int:
 
     env = os.environ.copy()
     env["PMSM_BUNDLED_PROFILES_DIR"] = str(stage_profiles)
+    rtt_bin = _ensure_rtt_bridge_binary(skip_build=args.skip_rtt_build)
+    if rtt_bin is not None:
+        env["PMSM_BUNDLED_RTT_BRIDGE"] = str(rtt_bin)
+        print(f"  + 内置高速 RTT 桥接: {rtt_bin.name} ({rtt_bin.stat().st_size / (1024 * 1024):.1f} MB)")
 
     spec_file = PKG_DIR / "pmsm_workbench.spec"
     cmd = [

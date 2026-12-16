@@ -83,12 +83,14 @@ def _run_probe(rest: list[str]) -> int:
     parser.add_argument("--dump-od", action="store_true", help="打印所匹配外部 od_profile.json 经 0xFE00 身份求值后的业务对象表")
     args = parser.parse_args(rest)
 
-    print(f"\n正在并发探测空闲串口 (Baud={args.baud}, SlaveID={args.id})...")
+    print(f"\n正在并发探测空闲串口与 SWD RTT 通道 (Baud={args.baud}, SlaveID={args.id})...")
     results, busy_ports = bc.discover_sdk_ports(
         cmd_baudrates=(args.baud,),
         log_baudrate=args.baud,
         slave_id=args.id,
         include_non_usb=args.all,
+        include_rtt=True,
+        keep_rtt_bridge=False,
     )
 
     if not results and not busy_ports:
@@ -221,6 +223,7 @@ def _run_all_self_tests() -> int:
     import _od_profile as op
     import _ota_updater as ota
     import _telem_proto as tp
+    import _transport as tr
 
     rc = bd.run_offline_self_test()
     if rc != 0:
@@ -228,6 +231,7 @@ def _run_all_self_tests() -> int:
     print(tp.self_test())
     op.run_self_test()
     ota.run_self_test()
+    print(tr.run_self_test())
     return 0
 
 

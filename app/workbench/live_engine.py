@@ -34,6 +34,7 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 import _telem_proto as tp  # noqa: E402
+import _transport as tr  # noqa: E402
 
 _NUM_RE = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
 _RAW_BUF_MAX = 65536
@@ -350,9 +351,13 @@ class LiveTelemetryEngine:
 
         # seq / 实时时间轴状态
         self._seq_initialized = False
+        self._skip_next_drop_check = False
+        self._reconfig_active = False
+        self._seq_reset_grace_until = 0.0
         self._last_seq = 0
         self._foc_tick_acc = 0
         self._jf_sample_idx = 0
+        self._jf_time_s = 0.0
         self._csv_t0: float | None = None
         self._csv_last_t = -1.0
 
@@ -445,6 +450,9 @@ class LiveTelemetryEngine:
         clear_ring: bool = True,
     ) -> None:
         with self._lock:
+            prev_proto = self.protocol
+            prev_sid = self.schema_id
+            prev_div = self.div
             if protocol is not None:
                 self.protocol = protocol
             if schema_id is not None:
@@ -463,16 +471,41 @@ class LiveTelemetryEngine:
                 self.div = int(div)
             if jf_channels is not None and 1 <= jf_channels <= 12:
                 self.jf_channels = int(jf_channels)
-            # WB-8：后台读线程运行时严禁跨线程直接修改 _raw_buf，置位标志交由读线程安全清空
-            self._pending_clear = True
-            if self._thread is None or not self._thread.is_alive():
-                self._raw_buf.clear()
-                self._pending_clear = False
-            self._seq_initialized = False
-            self._foc_tick_acc = 0
-            self._jf_sample_idx = 0
-            self._csv_t0 = None
-            self._csv_last_t = -1.0
+
+            reset_timeline = bool(
+                clear_ring
+                or (self.protocol != prev_proto)
+                or (self.protocol == "bin32" and self.schema_id != prev_sid)
+            )
+            if reset_timeline:
+                # WB-8：后台读线程运行时严禁跨线程直接修改 _raw_buf，置位标志交由读线程安全清空
+                self._pending_clear = True
+                if self._thread is None or not self._thread.is_alive():
+                    self._raw_buf.clear()
+                    self._pending_clear = False
+                self._reconfig_active = False
+                self._seq_initialized = False
+                self._skip_next_drop_check = False
+                self._seq_reset_grace_until = time.monotonic() + 0.30 if self.protocol == "bin32" else 0.0
+                self._foc_tick_acc = 0
+                self._jf_sample_idx = 0
+                self._jf_time_s = 0.0
+                self._csv_t0 = None
+                self._csv_last_t = -1.0
+                if clear_ring:
+                    # 开启全新波形会话（切遥测源 / 点击重发 ↻ / 重连）时同步清零统计，避免残留历史或切流瞬态计数
+                    self._seq_drops = 0
+                    self._bad_crc = 0
+                    self._resync_bytes = 0
+                    self._rate_t0 = time.monotonic()
+                    self._rate_frames0 = self._total_frames
+            elif self.div != prev_div:
+                # 仅切换分频系数且保留环形缓冲时，严禁把时间轴归零（否则 t 倒跳会破坏二分滑窗导致黑屏）；
+                # 仅豁免固件改分频清空队列造成的首帧丢帧误报，并刷新帧率测速起点。
+                self._skip_next_drop_check = True
+                self._rate_t0 = time.monotonic()
+                self._rate_frames0 = self._total_frames
+
             if self.protocol == "off":
                 self._eff_hz = 0.0
                 self._rate_t0 = time.monotonic()
@@ -480,23 +513,27 @@ class LiveTelemetryEngine:
             if clear_ring:
                 self._apply_ring_schema()
 
+    def begin_reconfig(self) -> None:
+        """在向板卡发送 0x0106/0x011C 切流/重发命令前进入静默期，阻止在途旧拍号与新流归零拍号碰撞。"""
+        with self._lock:
+            self._reconfig_active = True
+            self._pending_clear = True
+
+    def cancel_reconfig(self) -> None:
+        """切流命令未生效或失败时退出静默期，并豁免首帧连续性检查避免误报丢包。"""
+        with self._lock:
+            self._reconfig_active = False
+            self._skip_next_drop_check = True
+
+    def arm_skip_next_drop(self) -> None:
+        """仅切分频（不清屏）前提前豁免下一帧连续性检查，消除发令窗口内固件清队列产生的单次假丢包。"""
+        with self._lock:
+            self._skip_next_drop_check = True
+
     def connect(self, device: str, baudrate: int = 115200) -> tuple[bool, str]:
         self.disconnect()
-        import serial  # type: ignore[import-untyped]
-
         try:
-            ser = serial.Serial(
-                port=device,
-                baudrate=baudrate,
-                bytesize=8,
-                parity="N",
-                stopbits=1,
-                timeout=0.005,
-            )
-            try:
-                ser.dtr = True
-            except Exception:
-                pass
+            ser = tr.open_byte_stream(device, baudrate=baudrate, timeout=0.005)
             time.sleep(0.08)
             ser.reset_input_buffer()
         except Exception as exc:
@@ -511,8 +548,10 @@ class LiveTelemetryEngine:
             self._raw_buf.clear()
             self._pending_clear = False
             self._seq_initialized = False
+            self._skip_next_drop_check = False
             self._foc_tick_acc = 0
             self._jf_sample_idx = 0
+            self._jf_time_s = 0.0
             self._csv_t0 = None
             self._csv_last_t = -1.0
             self._total_frames = 0
@@ -763,6 +802,7 @@ class LiveTelemetryEngine:
             return
 
         if accepted_cnt > 0 and accepted_sid is not None:
+            clear_ring_for_reset = False
             # 单次加锁完成 schema 检查、dtype 查表、seq 解缠绕、统计与录制追加
             with self._lock:
                 cur_sid = self.schema_id
@@ -773,6 +813,9 @@ class LiveTelemetryEngine:
                     self.schema_id = accepted_sid
                     self._seq_initialized = False
                     self._foc_tick_acc = 0
+                    self._seq_drops = 0
+                    self._bad_crc = 0
+                    self._resync_bytes = 0
                     self._apply_ring_schema()
                 dt = self._get_bin32_dtype(schema)
 
@@ -781,6 +824,47 @@ class LiveTelemetryEngine:
                 flags = arr["flags"]
 
                 step = max(1, div)
+                # 切流/重发 0x0106 后 300 ms 宽限窗内：若在途旧拍号 (>512) 之后出现固件 s_FocSeq=0 归零边沿，
+                # 自动截断旧尾、清空残余画面并归零重锚定，彻底杜绝把拍号重置误报为数万帧丢包。
+                now_mono = time.monotonic()
+                if self._seq_reset_grace_until > 0.0:
+                    if now_mono > self._seq_reset_grace_until:
+                        self._seq_reset_grace_until = 0.0
+                    else:
+                        low_thr = max(256, 8 * step)
+                        reset_k: int | None = None
+                        if (
+                            self._seq_initialized
+                            and self._last_seq > 512
+                            and int(seqs[0]) <= low_thr
+                            and ((int(seqs[0]) - self._last_seq) & 0xFFFF) > 512
+                        ):
+                            reset_k = 0
+                        elif accepted_cnt > 1:
+                            ds_scan = (seqs[1:] - seqs[:-1]) & 0xFFFF
+                            cand = np.flatnonzero(
+                                (ds_scan > 512) & (seqs[:-1] > 512) & (seqs[1:] <= low_thr)
+                            )
+                            if len(cand) > 0:
+                                reset_k = int(cand[0]) + 1
+                        if reset_k is not None:
+                            if reset_k > 0:
+                                arr = arr[reset_k:]
+                                seqs = seqs[reset_k:]
+                                flags = flags[reset_k:]
+                                accepted = bytes(accepted[reset_k * tp.BIN_FRAME_BYTES :])
+                                accepted_cnt = len(seqs)
+                            self._seq_initialized = False
+                            self._skip_next_drop_check = False
+                            self._foc_tick_acc = 0
+                            self._seq_drops = 0
+                            self._bad_crc = 0
+                            self._resync_bytes = 0
+                            self._rate_t0 = now_mono
+                            self._rate_frames0 = self._total_frames
+                            self._seq_reset_grace_until = 0.0
+                            clear_ring_for_reset = True
+
                 ticks = np.empty(accepted_cnt, dtype=np.int64)
                 drops_batch = 0
                 if not self._seq_initialized:
@@ -796,7 +880,11 @@ class LiveTelemetryEngine:
                     prev_seq = self._last_seq
                     if start_i == 0:
                         d0 = (int(seqs[0]) - prev_seq) & 0xFFFF
-                        if d0 > step:
+                        if self._skip_next_drop_check:
+                            self._skip_next_drop_check = False
+                            if d0 == 0:
+                                d0 = step
+                        elif d0 > step:
                             drops_batch += int(round(d0 / step)) - 1
                         self._foc_tick_acc += d0
                         ticks[0] = self._foc_tick_acc
@@ -828,6 +916,8 @@ class LiveTelemetryEngine:
             ch_arrays.append((flags & 0x07).astype(np.float32))
             ch_arrays.append(((flags >> 3) & 0x07).astype(np.float32))
             ch_arrays.append(((flags >> 6) & 0x01).astype(np.float32))
+            if clear_ring_for_reset:
+                self.ring.clear()
             self.ring.append_batch(t_arr, ch_arrays)
         else:
             with self._lock:
@@ -912,7 +1002,9 @@ class LiveTelemetryEngine:
             self._resync_bytes += drop_total
             if m == 0:
                 return
-            idx0 = self._jf_sample_idx
+            dt_s = 1.0 / fs_eff
+            t0 = self._jf_time_s
+            self._jf_time_s = t0 + m * dt_s
             self._jf_sample_idx += m
             self._total_frames += m
             if self._recording:
@@ -926,7 +1018,7 @@ class LiveTelemetryEngine:
 
         assert mat_f32 is not None
         use_schema = sc is not None and (not sc.is_binary) and len(sc.fields) == n_ch
-        t_arr = (np.arange(idx0, idx0 + m, dtype=np.float64)) / fs_eff
+        t_arr = t0 + np.arange(m, dtype=np.float64) * dt_s
         if use_schema and sc is not None:
             ch_arrays = [sc.fields[c].convert_array(mat_f32[:, c].astype(np.float64)).astype(np.float32) for c in range(n_ch)]
         else:
@@ -989,6 +1081,10 @@ class LiveTelemetryEngine:
     def _feed_chunk(self, chunk: bytes, rx_ts: float) -> None:
         buf = self._raw_buf
         with self._lock:
+            if self._reconfig_active:
+                buf.clear()
+                self._pending_clear = False
+                return
             if self._pending_clear:
                 buf.clear()
                 self._pending_clear = False
@@ -1022,6 +1118,10 @@ class LiveTelemetryEngine:
                 break
 
             now = time.monotonic()
+            if self._reconfig_active:
+                batch.clear()
+                self._raw_buf.clear()
+                continue
             if chunk:
                 if not batch:
                     batch_t0 = now

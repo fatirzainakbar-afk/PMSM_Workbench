@@ -636,22 +636,11 @@ class TelemStreamReceiver:
             self._latest_phys = None
 
     def open(self) -> tuple[bool, str]:
-        import serial  # type: ignore[import-untyped]
+        import _transport as tr
 
         try:
-            ser = serial.Serial(
-                port=self.device,
-                baudrate=self.baudrate,
-                bytesize=8,
-                parity="N",
-                stopbits=1,
-                timeout=0.02,
-            )
-            try:
-                ser.dtr = True
-            except Exception:
-                pass
-            time.sleep(0.10)
+            ser = tr.open_byte_stream(self.device, baudrate=self.baudrate, timeout=0.02)
+            time.sleep(0.05 if tr.is_rtt_endpoint(self.device) else 0.10)
             ser.reset_input_buffer()
         except Exception as exc:
             return False, str(exc)

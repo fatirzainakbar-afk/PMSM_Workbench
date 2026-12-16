@@ -52,8 +52,19 @@ jobs:
             exit 1
           fi
 
+      - name: Set up Rust toolchain (for bundled high-speed RTT bridge)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rtt_bridge
+
+      - name: Build bundled Rust RTT bridge (macOS arm64)
+        run: cargo build --release --manifest-path rtt_bridge/Cargo.toml
+
       - name: Build macOS .app & .dmg
-        run: python packaging/build_app.py --out-dir dist_release
+        run: python packaging/build_app.py --out-dir dist_release --skip-rtt-build
 
       - name: Smoke test frozen macOS app binary
         run: |
@@ -111,8 +122,19 @@ jobs:
             exit 1
           }
 
+      - name: Set up Rust toolchain (for bundled high-speed RTT bridge)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rtt_bridge
+
+      - name: Build bundled Rust RTT bridge (Windows x64)
+        run: cargo build --release --manifest-path rtt_bridge/Cargo.toml
+
       - name: Build Windows Setup.exe & Portable .zip
-        run: python packaging/build_app.py --out-dir dist_release
+        run: python packaging/build_app.py --out-dir dist_release --skip-rtt-build
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v6

@@ -244,7 +244,6 @@ class BenchWidget(QWidget):
         self.cb_preset.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cb_preset.setMinimumContentsLength(22)
         self.cb_preset.setMinimumWidth(230)
-        self.cb_preset.view().setMinimumWidth(420)
         for key, label, _ in _PRESET_ITEMS:
             self.cb_preset.addItem(label, key)
         self.cb_preset.currentIndexChanged.connect(self._on_preset_changed)

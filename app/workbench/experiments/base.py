@@ -113,8 +113,10 @@ class ExperimentContext:
         drv = self.modbus.driver()
         if drv is None:
             return {}
+        # 20 kHz 高速流在线时插入轻微节流间隔，避免快照连续多笔读与 DATA 争抢共用 SWD 总线
+        pace = 0.004 if (self.telem.is_connected() and self.telem.protocol != "off") else 0.0
         with self.modbus.lock():
-            return tc._read_snapshot(drv)
+            return tc._read_snapshot(drv, pace_s=pace)
 
     def write_reg(self, addr: int, val32: int, label: str = "") -> None:
         ok, _, msg = self.modbus.write_u32(addr, val32)
@@ -134,18 +136,28 @@ class ExperimentContext:
             sensor_type=self.telem.sensor_type,
             has_adrc=self.telem.has_adrc,
         ) or tp.TELEM_SCHEMAS[group_id]
-        self.write_reg(tc.REG_TELEM_DIV, div, f"TELEM_DIV={div}")
-        self.telem.configure_stream(schema_id=group_id, fs_foc_hz=self.fs_foc_hz, div=div, clear_ring=False)
-        self.write_reg(tc.REG_TELEM_GROUP, group_id, f"TELEM_GROUP={group_id}")
-        time.sleep(0.04)
+        # 复用统一无损切流护栏：先进入静默期再下发 DIV/GROUP，避免固件 s_FocSeq 归零与在途旧帧碰撞制造假丢包
+        self.telem.begin_reconfig()
+        try:
+            self.write_reg(tc.REG_TELEM_DIV, div, f"TELEM_DIV={div}")
+            self.write_reg(tc.REG_TELEM_GROUP, group_id, f"TELEM_GROUP={group_id}")
+        except Exception:
+            self.telem.cancel_reconfig()
+            raise
         self.telem.flush_rx()
+        self.telem.configure_stream(
+            schema_id=group_id,
+            fs_foc_hz=self.fs_foc_hz,
+            div=div,
+            clear_ring=True,
+        )
         base = self.telem.frame_counter()
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             self.check_abort("wait_stream")
             if self.telem.frame_counter() > base:
                 return schema
-            time.sleep(0.02)
+            time.sleep(0.015)
         raise tc.AbortRunError(f"{timeout_s:.1f} s 内未收到遥测帧 (group={group_id}, div={div})")
 
     def start_record(self, init_phase: str, div: int) -> None:
@@ -214,13 +226,15 @@ class ExperimentContext:
         save_csv: bool,
         save_png: bool,
         pre_snap: dict[str, Any],
-        post_snap: dict[str, Any],
+        post_snap: dict[str, Any] | None = None,
         analyzer: Callable[[dict[str, np.ndarray], list[str], list[tc.PhaseEvent]], dict[str, Any]] | None = None,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """停止录波、解码 32 B/JustFloat、落盘 .npz/.csv/.png、计算插件指标并推送 GUI 结果表。"""
+        """停止录波、采集停录后快照、解码 32 B/JustFloat、落盘 .npz/.csv/.png 并推送 GUI 结果表。"""
         rec = self.telem.stop_recording()
         elapsed_s = max(1e-6, time.monotonic() - self._rec_t0)
+        if post_snap is None:
+            post_snap = self.snapshot_od()
         fs_eff_hz = self.fs_foc_hz / float(max(1, div))
         events = list(self._rec_events)
 

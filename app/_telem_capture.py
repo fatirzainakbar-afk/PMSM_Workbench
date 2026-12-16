@@ -86,6 +86,12 @@ SNAPSHOT_REGS: tuple[tuple[str, int, str], ...] = (
     ("spd_sync_mode", REG_SPD_SYNC_MODE, "u32"),
 )
 
+# 弹窗前时序预警/推荐时长只需读取相邻的加减速上限（单笔 4 寄存器块读，避免高频遥测期间连发 18 笔）
+TIMING_PROBE_REGS: tuple[tuple[str, int, str], ...] = (
+    ("spd_acc_max_pu", 0x020A, "q16"),
+    ("spd_dec_max_pu", 0x020C, "q16"),
+)
+
 CTRL_MODE_VELOCITY = 2
 STOP_MODE_FREE = 0
 STOP_MODE_BRAKE = 1
@@ -112,19 +118,46 @@ class AbortRunError(Exception):
     """单次工况因急停、护栏触发或通信故障中止。"""
 
 
-def _read_snapshot(modbus: bc.ModbusDriver) -> dict[str, Any]:
+def _format_snap_u32(u32: int, fmt: str) -> Any:
+    if fmt == "hex":
+        return f"0x{u32:08X}"
+    if fmt == "q16":
+        return round(mt.u32_to_s32(u32) / tp.Q16_SCALE, 6)
+    return u32
+
+
+def _read_snapshot(
+    modbus: bc.ModbusDriver,
+    regs: tuple[tuple[str, int, str], ...] = SNAPSHOT_REGS,
+    *,
+    pace_s: float = 0.0,
+) -> dict[str, Any]:
+    """读取板卡参数快照：自动将相邻 32-bit 寄存器合并为单笔块读以显著降低总线占用，块读异常时逐项回退。"""
     snap: dict[str, Any] = {}
-    for name, reg, fmt in SNAPSHOT_REGS:
-        ok, u32, _exc, msg = modbus.read_u32(reg)
-        if not ok or u32 is None:
-            snap[name] = f"ERR:{msg}"
-            continue
-        if fmt == "hex":
-            snap[name] = f"0x{u32:08X}"
-        elif fmt == "q16":
-            snap[name] = round(mt.u32_to_s32(u32) / tp.Q16_SCALE, 6)
+    groups: list[list[tuple[str, int, str]]] = []
+    for item in regs:
+        if groups and item[1] == groups[-1][-1][1] + 2 and len(groups[-1]) < 16:
+            groups[-1].append(item)
         else:
-            snap[name] = u32
+            groups.append([item])
+
+    for gi, grp in enumerate(groups):
+        if gi > 0 and pace_s > 0.0:
+            time.sleep(pace_s)
+        if len(grp) > 1:
+            start_addr = grp[0][1]
+            ok, raw_regs, _exc, _msg = modbus.read_regs(start_addr, len(grp) * 2)
+            if ok and raw_regs is not None and len(raw_regs) >= len(grp) * 2:
+                for idx, (name, _reg, fmt) in enumerate(grp):
+                    u32 = mt.regs_to_u32(raw_regs[idx * 2], raw_regs[idx * 2 + 1])
+                    snap[name] = _format_snap_u32(u32, fmt)
+                continue
+        for name, reg, fmt in grp:
+            ok, u32, _exc, msg = modbus.read_u32(reg)
+            if not ok or u32 is None:
+                snap[name] = f"ERR:{msg}"
+                continue
+            snap[name] = _format_snap_u32(u32, fmt)
     return snap
 
 

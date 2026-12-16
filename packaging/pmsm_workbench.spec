@@ -118,6 +118,7 @@ hiddenimports = [
     "_bench_cases_static",
     "_bench_cases_motion",
     "_bench_suite",
+    "_transport",
     "workbench.capabilities",
     "workbench.channel_controller",
     "workbench.monitor_panels",
@@ -125,10 +126,18 @@ hiddenimports = [
     "workbench.experiments.base",
 ]
 
+# 内置 Rust 高速 SWD RTT 桥接二进制 (pmsm-rtt-bridge / pmsm-rtt-bridge.exe)，开箱即用零外部依赖
+binaries: list[tuple[str, str]] = []
+_rtt_exe_name = "pmsm-rtt-bridge.exe" if sys.platform == "win32" else "pmsm-rtt-bridge"
+_rtt_env_bin = os.environ.get("PMSM_BUNDLED_RTT_BRIDGE", "").strip()
+_rtt_bin_path = Path(_rtt_env_bin) if _rtt_env_bin else (REPO_ROOT / "rtt_bridge" / "target" / "release" / _rtt_exe_name)
+if _rtt_bin_path.is_file():
+    binaries.append((str(_rtt_bin_path), "bin"))
+
 a = Analysis(
     [str(APP_DIR / "pmsm_workbench.py")],
     pathex=[str(APP_DIR)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

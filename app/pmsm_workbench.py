@@ -35,10 +35,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     import _app_paths as ap
+    import _transport as tr
     from workbench.main_window import MainWindow
     from workbench.theme import build_app_stylesheet, detect_system_theme, set_current_theme
 
+    tr.install_exit_signal_handlers()
     app = QApplication(sys.argv if argv is None else ["pmsm_workbench", *argv])
+    app.aboutToQuit.connect(tr.stop_all_rtt_bridges)
     if sys.platform == "win32":
         # Windows 原生样式叠加全局自定义 QSS 时，QComboBox 弹窗易出现点击命中错位；统一采用 Fusion 跨平台样式
         app.setStyle("Fusion")
@@ -54,7 +57,10 @@ def main(argv: list[str] | None = None) -> int:
     if not app.windowIcon().isNull():
         win.setWindowIcon(app.windowIcon())
     win.show()
-    return int(app.exec())
+    try:
+        return int(app.exec())
+    finally:
+        tr.stop_all_rtt_bridges()
 
 
 if __name__ == "__main__":

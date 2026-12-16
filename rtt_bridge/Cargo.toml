@@ -1,0 +1,19 @@
+[package]
+name = "pmsm-rtt-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "High-speed chip-agnostic ARM SWD SEGGER RTT 3-channel TCP bridge for PMSM Workbench"
+
+[dependencies]
+# Disable builtin-targets to keep binary tiny (~2 MB) and support any Cortex-M (e.g. STM32C562)
+# via generic ARM MEM-AP memory access without chip-specific YAML registries.
+probe-rs = { version = "0.31", default-features = false }
+# Reuses nusb already pulled by probe-rs for pipelined CMSIS-DAP v2 USB-HS Bulk transfers (zero extra download).
+nusb = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

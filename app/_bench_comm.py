@@ -30,6 +30,7 @@ if _TOOLS_DIR not in sys.path:
 
 import _modbus_core as mt  # noqa: E402
 import _telem_proto as tp  # noqa: E402
+import _transport as tr  # noqa: E402
 
 # ============================================================
 # 协议常量与 SDK V3 位定义 (mtr_core_types.h / app_dict.h)
@@ -47,6 +48,10 @@ _IO_DISCONNECT_TOKENS = (
     "bad file descriptor",
     "port is closed",
     "returned no data",
+    "broken pipe",
+    "connection reset",
+    "connection refused",
+    "(eof)",
 )
 
 # V3 能力位 (0x0012 CAPS)
@@ -397,17 +402,8 @@ class DebugPort:
                 self.disconnect_count += 1
 
     def open(self, *, settle_s: float = 0.0) -> tuple[bool, str]:
-        import serial  # type: ignore[import-untyped]
-
         try:
-            ser = serial.Serial(
-                port=self.device,
-                baudrate=self.baudrate,
-                bytesize=8,
-                parity="N",
-                stopbits=1,
-                timeout=0.05,
-            )
+            ser = tr.open_byte_stream(self.device, baudrate=self.baudrate, timeout=0.05)
         except Exception as exc:
             self._ser = None
             return False, str(exc)
@@ -573,17 +569,16 @@ class ModbusDriver:
                 time.sleep(rem)
 
     def connect(self, *, settle_s: float = 0.0) -> bool:
-        from pymodbus.client import ModbusSerialClient
-
         with self._lock:
-            self.client = ModbusSerialClient(
-                port=self.port,
-                baudrate=self.baudrate,
-                parity="N",
-                stopbits=1,
-                bytesize=8,
-                timeout=self.timeout_s,
-            )
+            try:
+                self.client = tr.create_modbus_client(
+                    self.port,
+                    baudrate=self.baudrate,
+                    timeout_s=self.timeout_s,
+                )
+            except Exception:
+                self.client = None
+                return False
             ok = bool(self.client.connect())
             if ok:
                 if settle_s > 0.0:
@@ -591,7 +586,29 @@ class ModbusDriver:
                 sock = getattr(self.client, "socket", None)
                 if sock is not None:
                     try:
-                        sock.reset_input_buffer()
+                        if hasattr(sock, "reset_input_buffer"):
+                            sock.reset_input_buffer()
+                        else:
+                            import socket as _sock
+                            import select as _sel
+
+                            try:
+                                sock.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
+                            except OSError:
+                                pass
+                            prev_to = sock.gettimeout()
+                            sock.setblocking(False)
+                            try:
+                                for _ in range(16):
+                                    r, _, _ = _sel.select([sock], [], [], 0.0)
+                                    if not r:
+                                        break
+                                    if not sock.recv(4096):
+                                        break
+                            except OSError:
+                                pass
+                            finally:
+                                sock.settimeout(prev_to)
                     except Exception:
                         pass
                 self.had_io_error = False
@@ -917,23 +934,10 @@ def probe_chan_id_port(
     timeout_s: float = 0.26,
     expected_role: int | None = None,
 ) -> tuple[bool, tp.ChanIdInfo | None, str]:
-    """向疑似 DATA/LOG 口发送只读身份探针 `?PMSM:ID\\n`，解析 32 B schema=0xFE 或 ASCII [I][ID]。"""
-    import serial  # type: ignore[import-untyped]
-
+    """向疑似 DATA/LOG 口（串口或 RTT）发送只读身份探针 `?PMSM:ID\\n`，解析 32 B schema=0xFE 或 ASCII [I][ID]。"""
     ser: Any = None
     try:
-        ser = serial.Serial(
-            port=device,
-            baudrate=baudrate,
-            bytesize=8,
-            parity="N",
-            stopbits=1,
-            timeout=0.04,
-        )
-        try:
-            ser.dtr = True
-        except Exception:
-            pass
+        ser = tr.open_byte_stream(device, baudrate=baudrate, timeout=0.04)
         time.sleep(0.03)
         try:
             ser.reset_input_buffer()
@@ -995,51 +999,79 @@ def probe_single_port(
     slave_id: int = 1,
     timeout_s: float = 0.24,
 ) -> PortProbeResult:
-    """对单个空闲串口依次执行只读身份探针 (DATA/LOG) 与 Modbus 0xFE00 探测 (CMD)。"""
+    """对单个空闲串口或 RTT 通道依次执行只读身份探针 (DATA/LOG) 与 Modbus 0xFE00 探测 (CMD)。"""
     label = info.label_detail()
-    # 1. 先探测 DATA/LOG（仅发送 9 B ASCII `?PMSM:ID\n`，对 Modbus RTU 零副作用；对 CDC/LOG 约 40 ms 返回）
-    ok_ch, ch_info, msg_ch = probe_chan_id_port(info.device, baudrate=log_baudrate, timeout_s=timeout_s)
-    if ok_ch and ch_info is not None:
-        return PortProbeResult(
-            device=info.device,
-            port_label=label,
-            role=ch_info.role_name,
-            board_tag=ch_info.board_tag,
-            fw_ver_str=ch_info.fw_ver_str,
-            uid32=ch_info.uid32,
-            baudrate=log_baudrate,
-            chan_info=ch_info,
-            detail=f"CH={ch_info.role_name} {ch_info.board_tag} {ch_info.fw_ver_str} UID={ch_info.uid32_hex}",
-        )
+    is_rtt = tr.is_rtt_endpoint(info.device)
+    prefer_cmd_first = False
+    if is_rtt:
+        try:
+            kind, _arg, num = tr.parse_rtt_endpoint(info.device)
+            prefer_cmd_first = (kind == "backend" and num == 0)
+        except ValueError:
+            prefer_cmd_first = False
 
-    # 2. 再探测 CMD Modbus RTU (0xFE00)
-    last_err = msg_ch
-    for baud in cmd_baudrates:
-        ok_cmd, ident, msg_cmd = probe_cmd_port(info.device, baudrate=baud, slave_id=slave_id, timeout_s=timeout_s)
-        if ok_cmd and ident is not None:
-            return PortProbeResult(
-                device=info.device,
-                port_label=label,
-                role="CMD",
-                board_tag=ident.board_tag_str,
-                fw_ver_str=ident.fw_ver_str,
-                uid32=ident.uid32,
-                baudrate=baud,
-                slave_id=slave_id,
-                sys_ident=ident,
-                od_schema_hash=ident.od_schema_hash,
-                detail=(
-                    f"CMD {ident.board_tag_str} {ident.fw_ver_str} UID={ident.uid32_hex} "
-                    f"({ident.foc_freq_hz // 1000}kHz, Hash={ident.od_schema_hash_hex})"
+    def _try_chan_id() -> tuple[PortProbeResult | None, str]:
+        ok_ch, ch_info, msg_ch = probe_chan_id_port(info.device, baudrate=log_baudrate, timeout_s=timeout_s)
+        if ok_ch and ch_info is not None:
+            return (
+                PortProbeResult(
+                    device=info.device,
+                    port_label=label,
+                    role=ch_info.role_name,
+                    board_tag=ch_info.board_tag,
+                    fw_ver_str=ch_info.fw_ver_str,
+                    uid32=ch_info.uid32,
+                    baudrate=log_baudrate,
+                    chan_info=ch_info,
+                    detail=f"CH={ch_info.role_name} {ch_info.board_tag} {ch_info.fw_ver_str} UID={ch_info.uid32_hex}",
                 ),
+                "",
             )
-        last_err = msg_cmd
+        return None, msg_ch
+
+    def _try_cmd() -> tuple[PortProbeResult | None, str]:
+        last_cmd_err = ""
+        eff_bauds = (cmd_baudrates[0],) if (is_rtt and cmd_baudrates) else cmd_baudrates
+        for baud in eff_bauds:
+            ok_cmd, ident, msg_cmd = probe_cmd_port(info.device, baudrate=baud, slave_id=slave_id, timeout_s=timeout_s)
+            if ok_cmd and ident is not None:
+                return (
+                    PortProbeResult(
+                        device=info.device,
+                        port_label=label,
+                        role="CMD",
+                        board_tag=ident.board_tag_str,
+                        fw_ver_str=ident.fw_ver_str,
+                        uid32=ident.uid32,
+                        baudrate=baud,
+                        slave_id=slave_id,
+                        sys_ident=ident,
+                        od_schema_hash=ident.od_schema_hash,
+                        detail=(
+                            f"CMD {ident.board_tag_str} {ident.fw_ver_str} UID={ident.uid32_hex} "
+                            f"({ident.foc_freq_hz // 1000}kHz, Hash={ident.od_schema_hash_hex})"
+                        ),
+                    ),
+                    "",
+                )
+            last_cmd_err = msg_cmd
+        return None, last_cmd_err
+
+    # RTT Ch0 约定为 CMD 优先，直接探测 0xFE00 可省去一次完整超时并避免向 Modbus 通道发送 ASCII 探针；
+    # 其余端口仍先探 DATA/LOG（仅发 9 B `?PMSM:ID\n`，对串口 Modbus 无副作用），失败后再回退 CMD。
+    first_fn, second_fn = (_try_cmd, _try_chan_id) if prefer_cmd_first else (_try_chan_id, _try_cmd)
+    res1, err1 = first_fn()
+    if res1 is not None:
+        return res1
+    res2, err2 = second_fn()
+    if res2 is not None:
+        return res2
 
     return PortProbeResult(
         device=info.device,
         port_label=label,
         role="UNKNOWN",
-        detail=last_err or "未识别为 PMSM SDK 设备",
+        detail=err2 or err1 or "未识别为 PMSM SDK 设备",
     )
 
 
@@ -1050,14 +1082,35 @@ def discover_sdk_ports(
     slave_id: int = 1,
     include_non_usb: bool = False,
     timeout_s: float = 0.24,
+    include_rtt: bool = True,
+    keep_rtt_bridge: bool = False,
 ) -> tuple[list[PortProbeResult], list[mt.SerialPortInfo]]:
-    """并发探测所有空闲 USB 串口（绝不触碰已被占用的串口），返回 (探测结果列表, 已占用串口列表)。"""
+    """并发探测所有空闲 USB 串口与 SWD RTT 通道（绝不触碰已被占用的串口），返回 (探测结果列表, 已占用串口列表)。"""
     free_ports, busy_ports = mt.scan_serial_ports(include_non_usb=include_non_usb)
-    if not free_ports:
+    rtt_endpoints: list[mt.SerialPortInfo] = []
+    rtt_started_here = False
+    if include_rtt:
+        try:
+            rtt_endpoints, rtt_started_here, _ = tr.get_rtt_manager().ensure_discover_endpoints(
+                force_probe=(len(free_ports) == 0),
+                timeout_s=2.8,
+            )
+        except Exception:
+            rtt_endpoints, rtt_started_here = [], False
+
+    # SWD RTT 桥接处于在线状态时，跳过调试探针自带的伴生 CDC 串口（如 DAPLink 0x0D28:0x0204），
+    # 避免同一探针上并发操作 CMSIS-DAPv2 SWD 与 CDC-ACM 造成 USB 复合冲突或目标复位；
+    # 若目标板未启用 RTT（0U 串口模式），桥接已自动停机且 rtt_endpoints 为空，所有串口仍完整探测。
+    if rtt_endpoints:
+        serial_candidates = [p for p in free_ports if not tr.is_debug_probe_serial_port(p)]
+    else:
+        serial_candidates = list(free_ports)
+    candidates = serial_candidates + list(rtt_endpoints)
+    if not candidates:
         return [], busy_ports
 
     results: list[PortProbeResult] = []
-    max_workers = min(8, len(free_ports))
+    max_workers = min(8, len(candidates))
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pmsm-probe") as pool:
         futs = [
             pool.submit(
@@ -1068,10 +1121,17 @@ def discover_sdk_ports(
                 slave_id=slave_id,
                 timeout_s=timeout_s,
             )
-            for p in free_ports
+            for p in candidates
         ]
         for fut in futs:
             results.append(fut.result())
+
+    has_valid_rtt = any(
+        tr.is_rtt_endpoint(r.device) and r.role in ("CMD", "DATA", "LOG")
+        for r in results
+    )
+    if rtt_started_here and ((not keep_rtt_bridge) or (not has_valid_rtt)):
+        tr.release_rtt_if_unused([])
 
     role_ord = {"CMD": 0, "DATA": 1, "LOG": 2, "UNKNOWN": 3}
     results.sort(key=lambda r: (role_ord.get(r.role, 9), r.device))

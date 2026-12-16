@@ -27,8 +27,8 @@ import time
 from typing import Any, Callable, Iterator
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
-from PySide6.QtGui import QFocusEvent, QKeyEvent
-from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QDoubleSpinBox, QSlider, QWidget
+from PySide6.QtGui import QFocusEvent, QFontMetrics, QKeyEvent
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QDoubleSpinBox, QSlider, QWidget
 
 _TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
 if _TOOLS_DIR not in sys.path:
@@ -111,13 +111,62 @@ class LinkGateManager:
 # -----------------------------------------------------------------------------
 # 全局滚轮保护与通用权威确认控件 (Request -> Ack -> Commit)
 # -----------------------------------------------------------------------------
+def fit_combo_popup_width(combo: QComboBox) -> None:
+    """按当前全部条目与平台弹出菜单实际字体宽度自适应 QComboBox 下拉弹窗宽度。
+
+    解决 macOS Qt 6 原生弹出菜单左侧勾选槽 (✓) 与自定义 QSS 窄框导致的选项右端截断问题，
+    同时兼容 Windows / Linux 高分屏缩放与动态刷新的串口/遥测下拉列表。
+    """
+    view = combo.view()
+    if view is None or combo.count() <= 0:
+        return
+    fms: list[QFontMetrics] = [combo.fontMetrics(), view.fontMetrics()]
+    app_inst = QApplication.instance()
+    if isinstance(app_inst, QApplication):
+        fms.append(QFontMetrics(app_inst.font("QMenu")))
+    max_text_w = 0
+    for i in range(combo.count()):
+        txt = combo.itemText(i)
+        if not txt:
+            continue
+        w_item = max(fm.horizontalAdvance(txt) for fm in fms)
+        if w_item > max_text_w:
+            max_text_w = w_item
+    if max_text_w <= 0:
+        return
+    # macOS 弹出菜单左侧自带 ~30 px 勾选槽 (✓) 与右侧留白；Windows/Linux 需左右内边距
+    extra = 68 if sys.platform == "darwin" else 40
+    if combo.count() > combo.maxVisibleItems():
+        sb = view.verticalScrollBar()
+        extra += sb.sizeHint().width() if sb is not None else 18
+    needed = min(600, max(combo.width(), max_text_w + extra))
+    if view.minimumWidth() != needed:
+        view.setMinimumWidth(needed)
+
+
 class NoWheelFilter(QObject):
-    """全局事件过滤器：拦截所有下拉框、数值框与滑块的滚轮事件，防止 macOS 触控板误触改参/发令。"""
+    """全局事件过滤器：
+    1. 拦截所有下拉框、数值框与滑块的滚轮事件，防止 macOS 触控板误触改参/发令；
+    2. 在任意 QComboBox 展开下拉弹窗前自动按内容测算弹窗最小宽度，架构级杜绝文字截断。
+    """
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Wheel and isinstance(watched, (QComboBox, QAbstractSpinBox, QSlider)):
+        etype = event.type()
+        if etype == QEvent.Type.Wheel and isinstance(watched, (QComboBox, QAbstractSpinBox, QSlider)):
             event.ignore()
             return True
+        if isinstance(watched, QComboBox) and etype in (
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.KeyPress,
+        ):
+            fit_combo_popup_width(watched)
+        elif etype == QEvent.Type.Show and isinstance(watched, QWidget):
+            parent = watched.parent()
+            if isinstance(parent, QComboBox) and watched is not parent:
+                fit_combo_popup_width(parent)
+                view = parent.view()
+                if view is not None and watched.minimumWidth() < view.minimumWidth():
+                    watched.setMinimumWidth(view.minimumWidth())
         return super().eventFilter(watched, event)
 
 

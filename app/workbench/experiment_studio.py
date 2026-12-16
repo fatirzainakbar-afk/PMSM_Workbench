@@ -587,12 +587,13 @@ class ExperimentStudioWidget(QWidget):
             if setter is not None:
                 setter(v)
 
-    def _read_sys_snapshot(self) -> dict[str, Any]:
+    def _read_sys_snapshot(self, *, timing_only: bool = True) -> dict[str, Any]:
         drv = self._modbus.driver()
         if drv is None or not self._modbus.is_connected():
             return {}
+        regs = tc.TIMING_PROBE_REGS if timing_only else tc.SNAPSHOT_REGS
         with self._modbus.lock():
-            return tc._read_snapshot(drv)
+            return tc._read_snapshot(drv, regs=regs)
 
     def probe_and_recommend(self, *, silent: bool = False) -> None:
         """后台异步读取板卡当前参数，调用当前工况插件 recommend_params() 自动推算并回填推荐值（零阻塞主线程）。"""

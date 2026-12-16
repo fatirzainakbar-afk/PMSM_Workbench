@@ -119,6 +119,23 @@ def bundled_experiments_dir() -> Path | None:
     return dev_cand if dev_cand.is_dir() else None
 
 
+def bundled_rtt_bridge_path() -> Path | None:
+    """返回随软件内置或源码编译产出的高速 Rust RTT 桥接可执行文件路径 (`pmsm-rtt-bridge`)。"""
+    exe_name = "pmsm-rtt-bridge.exe" if os.name == "nt" else "pmsm-rtt-bridge"
+    candidates: list[Path] = []
+    if is_frozen():
+        candidates.append(bundle_root() / "bin" / exe_name)
+        candidates.append(bundle_root() / exe_name)
+    else:
+        root = bundle_root()
+        candidates.append(root / "rtt_bridge" / "target" / "release" / exe_name)
+        candidates.append(root / "rtt_bridge" / "target" / "debug" / exe_name)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _prefs_file() -> Path:
     return user_config_dir() / "workbench_prefs.json"
 

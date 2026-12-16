@@ -23,6 +23,7 @@ if _TOOLS_DIR not in sys.path:
 
 import _bench_comm as bc  # noqa: E402
 import _modbus_core as mt  # noqa: E402
+import _transport as tr  # noqa: E402
 
 
 def list_serial_ports(
@@ -60,7 +61,7 @@ class ModbusService:
         drv = bc.ModbusDriver(device, baudrate, slave_id, timeout_s=0.5)
         drv.attach_lock(self._lock)
         if not drv.connect(settle_s=0.08):
-            return False, f"无法打开 Modbus 串口 {device}"
+            return False, f"无法打开 Modbus 通道 {device}"
         with self._lock:
             self._drv = drv
             self._caps = None
@@ -228,21 +229,8 @@ class ReadOnlyLogService:
 
     def connect(self, device: str, baudrate: int = 115200) -> tuple[bool, str]:
         self.disconnect()
-        import serial  # type: ignore[import-untyped]
-
         try:
-            ser = serial.Serial(
-                port=device,
-                baudrate=baudrate,
-                bytesize=8,
-                parity="N",
-                stopbits=1,
-                timeout=0.05,
-            )
-            try:
-                ser.dtr = True
-            except Exception:
-                pass
+            ser = tr.open_byte_stream(device, baudrate=baudrate, timeout=0.05)
         except Exception as exc:
             return False, str(exc)
 

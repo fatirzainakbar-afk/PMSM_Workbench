@@ -454,7 +454,10 @@ class MainWindow(QMainWindow):
 
     def _on_ports_updated(self, all_ports: list[Any]) -> None:
         if hasattr(self, "generic_tab"):
-            self.generic_tab.update_scanned_ports(all_ports)
+            import _transport as _tr
+
+            serial_only = [(p, busy) for p, busy in all_ports if not _tr.is_rtt_endpoint(p.device)]
+            self.generic_tab.update_scanned_ports(serial_only)
 
     def _on_discover_busy_changed(self, busy: bool) -> None:
         if hasattr(self, "_welcome_card"):
@@ -1412,13 +1415,14 @@ class MainWindow(QMainWindow):
                 self._theme_hooked = False
 
         self._status_timer.stop()
-        self.channel_bar.shutdown()
+        self.channel_bar.stop_timers()
         self.log_panel.stop_timers()
         self.scope_tab.stop_timer()
         self.cli_widget.shutdown()
         self.generic_tab.shutdown()
         self.bench_tab.wait_stop(1500)
         self.studio_tab.wait_stop(1500)
+        # 先在 RTT/串口链路仍存活时执行安全停机与关波，再断开各客户端，最后释放 SWD RTT 桥接
         if not self._safe_exit_done and self.modbus.is_connected():
             self.modbus.safe_detach()
         if self._ota_worker is not None:
@@ -1427,6 +1431,7 @@ class MainWindow(QMainWindow):
         self.modbus.disconnect()
         self.telem.disconnect()
         self.log_ser.disconnect()
+        self.channel_bar.shutdown()
 
         if self._pending_ota_install is not None:
             pkg_path, pkg_kind = self._pending_ota_install

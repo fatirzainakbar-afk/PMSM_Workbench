@@ -221,7 +221,7 @@ class SpeedStepResponseExperiment(BaseExperiment):
                 ctx.progress(idx - 1, len(speeds), f"[{idx}/{len(speeds)}] 目标 {target_pu:+.2f} PU")
                 ctx.log(f"--- [{idx}/{len(speeds)}] 开始 {label} (target={target_pu:+.3f} PU) ---")
 
-                pre_snap = ctx.snapshot_od()
+                pre_snap = dict(entry_snap) if idx == 1 else ctx.snapshot_od()
                 status = "PASS"
                 err_msg = ""
 
@@ -239,7 +239,6 @@ class SpeedStepResponseExperiment(BaseExperiment):
                     status = "ABORT"
                     err_msg = str(exc)
                     ctx.safe_stop()
-                    post_snap = ctx.snapshot_od()
                     ctx.stop_and_archive(
                         label=label,
                         schema=schema,
@@ -249,12 +248,11 @@ class SpeedStepResponseExperiment(BaseExperiment):
                         save_csv=save_csv,
                         save_png=save_png,
                         pre_snap=pre_snap,
-                        post_snap=post_snap,
+                        post_snap=None,
                         analyzer=lambda c, p, _e, t=target_pu: {"target_pu": round(t, 3), **_analyze_step_run(c, p, t)},
                     )
                     raise
 
-                post_snap = ctx.snapshot_od()
                 row = ctx.stop_and_archive(
                     label=label,
                     schema=schema,
@@ -264,7 +262,7 @@ class SpeedStepResponseExperiment(BaseExperiment):
                     save_csv=save_csv,
                     save_png=save_png,
                     pre_snap=pre_snap,
-                    post_snap=post_snap,
+                    post_snap=None,
                     analyzer=lambda c, p, _e, t=target_pu: {"target_pu": round(t, 3), **_analyze_step_run(c, p, t)},
                 )
                 m = row.get("metrics", {})

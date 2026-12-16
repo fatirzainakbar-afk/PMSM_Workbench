@@ -33,3 +33,7 @@ following open-source libraries, each governed by its own license terms:
 5. pymodbus
    License : BSD-3-Clause License
    Website : https://github.com/pymodbus-dev/pymodbus
+
+6. probe-rs (bundled via pmsm-rtt-bridge)
+   License : MIT License OR Apache License, Version 2.0
+   Website : https://probe.rs/

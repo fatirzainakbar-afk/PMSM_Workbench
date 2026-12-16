@@ -126,7 +126,6 @@ class ScopeWidget(QWidget):
         self.cb_group.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cb_group.setMinimumContentsLength(14)
         self.cb_group.setMinimumWidth(155)
-        self.cb_group.view().setMinimumWidth(260)
         self.cb_group.set_commit_handler(self._on_group_commit)
         bar.addWidget(self.cb_group)
 
@@ -139,7 +138,6 @@ class ScopeWidget(QWidget):
         self.cb_div.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cb_div.setMinimumContentsLength(9)
         self.cb_div.setMinimumWidth(98)
-        self.cb_div.view().setMinimumWidth(132)
         self.cb_div.set_commit_handler(self._on_div_commit)
         bar.addWidget(self.cb_div)
 
@@ -691,6 +689,8 @@ class ScopeWidget(QWidget):
             self.cb_div.sync_confirmed(div)
             if self._engine.div != div:
                 self._engine.configure_stream(div=div, clear_ring=False)
+                self._last_drawn_frames = -1
+                self._plot_dirty = True
         self._sync_timer_state()
         self._update_mode_badge(force=True)
 
@@ -908,15 +908,23 @@ class ScopeWidget(QWidget):
         cur_div = int(self.cb_div.confirmed_data() or self.cb_div.currentData() or 1)
         if not self._fw_has_data_telem or not (self._link_mask & LINK_CMD) or self._telem_commit_fn is None:
             return False
-        ok = bool(self._telem_commit_fn(int(gid), cur_div, True, gid > 0))
+        self._engine.begin_reconfig()
+        try:
+            ok = bool(self._telem_commit_fn(int(gid), cur_div, True, gid > 0))
+        except Exception:
+            self._engine.cancel_reconfig()
+            raise
         if not ok:
+            self._engine.cancel_reconfig()
             return False
         self._exit_offline_for_live_cfg()
+        self._engine.flush_rx()
         if gid == 0:
             self._engine.configure_stream(protocol="off", schema_id=0, div=cur_div, clear_ring=True)
             self._clear_plot_display()
         else:
             self._engine.configure_stream(schema_id=int(gid), div=cur_div, clear_ring=True)
+            self._clear_plot_display()
         self._last_drawn_frames = -1
         self._plot_dirty = True
         self._sync_timer_state()
@@ -929,11 +937,16 @@ class ScopeWidget(QWidget):
             return False
         cur_group = self.cb_group.confirmed_data() or self.cb_group.currentData()
         cur_gid = int(cur_group[1]) if cur_group is not None else 0
+        self._engine.arm_skip_next_drop()
         ok = bool(self._telem_commit_fn(max(0, cur_gid), new_div, False, True))
         if not ok:
             return False
+        self._exit_offline_for_live_cfg()
         self._engine.configure_stream(div=new_div, clear_ring=False)
+        self._last_drawn_frames = -1
         self._plot_dirty = True
+        self._sync_timer_state()
+        self._update_mode_badge(force=True)
         return True
 
     def _on_resend_telem(self) -> None:
@@ -944,18 +957,26 @@ class ScopeWidget(QWidget):
         if cur_group is None:
             return
         _proto, gid = cur_group
-        ok = bool(self._telem_commit_fn(int(gid), cur_div, True, gid > 0))
+        self._engine.begin_reconfig()
+        try:
+            ok = bool(self._telem_commit_fn(int(gid), cur_div, True, gid > 0))
+        except Exception:
+            self._engine.cancel_reconfig()
+            raise
         if ok:
             self._exit_offline_for_live_cfg()
+            self._engine.flush_rx()
             if gid == 0:
                 self._engine.configure_stream(protocol="off", schema_id=0, div=cur_div, clear_ring=True)
-                self._clear_plot_display()
             else:
                 self._engine.configure_stream(schema_id=int(gid), div=cur_div, clear_ring=True)
+            self._clear_plot_display()
             self._last_drawn_frames = -1
             self._plot_dirty = True
             self._sync_timer_state()
             self._update_mode_badge(force=True)
+        else:
+            self._engine.cancel_reconfig()
 
     def _on_pause_toggled(self, checked: bool) -> None:
         self._paused = checked
