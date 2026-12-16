@@ -15,8 +15,7 @@ PMSM Workbench — 内嵌式完备 Modbus RTU CLI 控制台组件
 
 from __future__ import annotations
 
-import contextlib
-import io
+from collections import deque
 from pathlib import Path
 import queue
 import sys
@@ -40,6 +39,7 @@ _TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+import _modbus_cli as mcli  # noqa: E402
 import _modbus_core as mt  # noqa: E402
 import _od_profile as op  # noqa: E402
 from workbench.comm_hub import ModbusService  # noqa: E402
@@ -194,6 +194,7 @@ class ModbusCliWidget(QWidget):
     sig_output = Signal(str, str)          # (kind: cmd|ok|err|warn|info|raw, text)
     sig_telem_changed = Signal(int, int)   # (group_id or -1, div or -1)
     sig_board_cmd_written = Signal(int, object)  # (reg_addr, u32_val)
+    sig_raw_toggled = Signal(bool)         # 工作线程安全同步 HEX 帧复选框
 
     def __init__(self, modbus: ModbusService, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -204,12 +205,13 @@ class ModbusCliWidget(QWidget):
         self._dyn_entries: list[op.EvaluatedOdObject] = []
         self._dyn_by_name: dict[str, op.EvaluatedOdObject] = {}
         self._dyn_by_addr: dict[int, op.EvaluatedOdObject] = {}
-        self._lines_buf: list[tuple[str, str]] = []
+        self._lines_buf: deque[tuple[str, str]] = deque(maxlen=1500)
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._stop_evt = threading.Event()
         self._worker = threading.Thread(target=self._worker_loop, name="wb-cli-exec", daemon=True)
 
         self.sig_output.connect(self._append_line)
+        self.sig_raw_toggled.connect(self._on_sync_raw_checkbox)
         self._build_ui()
         self._worker.start()
 
@@ -279,7 +281,7 @@ class ModbusCliWidget(QWidget):
         self._lbl_title.setStyleSheet(f"color:{t.text_accent}; font-weight:600;")
         self._lbl_prompt.setStyleSheet(f"color:{t.cli_cmd}; font-family:Menlo,monospace; font-weight:700;")
         self.txt_out.clear()
-        for kind, text in self._lines_buf[-800:]:
+        for kind, text in list(self._lines_buf)[-800:]:
             self._render_line(kind, text, t)
 
     def apply_profile(
@@ -361,6 +363,11 @@ class ModbusCliWidget(QWidget):
     def _on_raw_toggled(self, checked: bool) -> None:
         self._show_raw = checked
 
+    def _on_sync_raw_checkbox(self, checked: bool) -> None:
+        self.chk_raw.blockSignals(True)
+        self.chk_raw.setChecked(checked)
+        self.chk_raw.blockSignals(False)
+
     def _clear_output(self) -> None:
         self._lines_buf.clear()
         self.txt_out.clear()
@@ -410,8 +417,6 @@ class ModbusCliWidget(QWidget):
 
     def _append_line(self, kind: str, text: str) -> None:
         self._lines_buf.append((kind, text))
-        if len(self._lines_buf) > 1500:
-            self._lines_buf = self._lines_buf[-1000:]
         self._render_line(kind, text, current_theme())
 
     def _worker_loop(self) -> None:
@@ -427,13 +432,14 @@ class ModbusCliWidget(QWidget):
             except Exception as exc:
                 self.sig_output.emit("err", f"✖ 命令执行异常: {exc}")
 
-    def _emit_captured(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            ret = fn(*args, **kwargs)
-        text = buf.getvalue().strip("\n")
-        if text:
-            self.sig_output.emit("raw" if self._show_raw else "info", text)
+    def _call_mcli(self, fn: Any, *args: Any, slave_id: int, **kwargs: Any) -> Any:
+        """通过显式 emit 回调与显式 slave_id 调用 _modbus_cli（零触碰全局 sys.stdout 与 mt.SLAVE_ID）。"""
+        lines: list[str] = []
+        ret = fn(*args, slave_id=slave_id, emit=lines.append, **kwargs)
+        if lines:
+            text = "\n".join(str(x) for x in lines).strip("\n")
+            if text:
+                self.sig_output.emit("raw" if self._show_raw else "info", text)
         return ret
 
     def _exec_one(self, line: str) -> None:
@@ -450,7 +456,7 @@ class ModbusCliWidget(QWidget):
                 self._show_raw = parts[1].lower() in ("1", "on", "true", "yes")
             else:
                 self._show_raw = not self._show_raw
-            self.chk_raw.setChecked(self._show_raw)
+            self.sig_raw_toggled.emit(self._show_raw)
             self.sig_output.emit("info", f"HEX 帧明细显示: {'ON' if self._show_raw else 'OFF'}")
             return
         if cmd == "regs":
@@ -507,10 +513,10 @@ class ModbusCliWidget(QWidget):
         show_raw = self._show_raw
         with self._modbus.lock():
             client = drv.client
-            mt.SLAVE_ID = drv.slave_id
+            sid = int(drv.slave_id)
 
             if cmd == "stat":
-                self._emit_captured(mt._cmd_stat, client, show_raw)
+                self._call_mcli(mcli._cmd_stat, client, show_raw, slave_id=sid)
                 return
             if cmd in ("params", "gains"):
                 target_z = 2 if cmd == "params" else 3
@@ -522,7 +528,9 @@ class ModbusCliWidget(QWidget):
                         return
                     out_lines = [f"── {z_title} ({len(z_entries)} 项) ──"]
                     for e in z_entries:
-                        ok_r, regs_r, resp_r = self._emit_captured(mt.tx_read_regs, client, e.addr, 2, show_raw=show_raw)
+                        ok_r, regs_r, resp_r = self._call_mcli(
+                            mcli.tx_read_regs, client, e.addr, 2, show_raw=show_raw, slave_id=sid
+                        )
                         if ok_r and regs_r is not None:
                             v32 = mt.regs_to_u32(regs_r[0], regs_r[1])
                             out_lines.append(f"  0x{e.addr:04X}  {e.name:<18s} = {self._format_entry_val(e, v32)}")
@@ -531,7 +539,7 @@ class ModbusCliWidget(QWidget):
                     self.sig_output.emit("ok", "\n".join(out_lines))
                 else:
                     title = "域 2：电机物理与限幅配置" if target_z == 2 else "域 3：控制环路增益与同步核"
-                    self._emit_captured(mt._cmd_dump_zone, client, target_z, title, show_raw)
+                    self._call_mcli(mcli._cmd_dump_zone, client, target_z, title, show_raw, slave_id=sid)
                 return
 
             if cmd in ("r", "read"):
@@ -540,7 +548,7 @@ class ModbusCliWidget(QWidget):
                     return
                 addr = self._resolve_reg_ref(parts[1])
                 count = mt.parse_uint(parts[2]) if len(parts) >= 3 else 2
-                ok, regs, resp = self._emit_captured(mt.tx_read_regs, client, addr, count, show_raw=show_raw)
+                ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, addr, count, show_raw=show_raw, slave_id=sid)
                 if ok and regs is not None:
                     if count == 2 and (addr & 1) == 0:
                         v32 = mt.regs_to_u32(regs[0], regs[1])
@@ -568,7 +576,7 @@ class ModbusCliWidget(QWidget):
                 if not (0 <= val16 <= 0xFFFF):
                     self.sig_output.emit("err", "✖ FC=0x06 仅支持 0..65535，写 32-bit 请用 w32 或 wq")
                     return
-                ok, resp = self._emit_captured(mt.tx_write_u16, client, addr, val16, show_raw=show_raw)
+                ok, resp = self._call_mcli(mcli.tx_write_u16, client, addr, val16, show_raw=show_raw, slave_id=sid)
                 if ok:
                     self.sig_output.emit("ok", f"✓ 写入 0x{addr:04X} = {val16} (0x{val16:04X})")
                     self.sig_board_cmd_written.emit(addr, val16)
@@ -586,7 +594,7 @@ class ModbusCliWidget(QWidget):
                     return
                 addr = self._resolve_reg_ref(parts[1])
                 val32 = int(parts[2], 0)
-                ok, resp = self._emit_captured(mt.tx_write_u32, client, addr, val32, show_raw=show_raw)
+                ok, resp = self._call_mcli(mcli.tx_write_u32, client, addr, val32, show_raw=show_raw, slave_id=sid)
                 if ok:
                     self.sig_output.emit("ok", f"✓ 写入 0x{addr:04X} = {val32} (0x{val32 & 0xFFFFFFFF:08X})")
                     self.sig_board_cmd_written.emit(addr, val32 & 0xFFFFFFFF)
@@ -605,7 +613,7 @@ class ModbusCliWidget(QWidget):
                 addr = self._resolve_reg_ref(parts[1])
                 val_pu = float(parts[2])
                 q16 = mt.float_to_q16(val_pu)
-                ok, resp = self._emit_captured(mt.tx_write_u32, client, addr, q16, show_raw=show_raw)
+                ok, resp = self._call_mcli(mcli.tx_write_u32, client, addr, q16, show_raw=show_raw, slave_id=sid)
                 if ok:
                     self.sig_output.emit("ok", f"✓ 0x{addr:04X} ← {val_pu:+.6f} PU (Q16={q16})")
                     self.sig_board_cmd_written.emit(addr, q16 & 0xFFFFFFFF)
@@ -614,23 +622,23 @@ class ModbusCliWidget(QWidget):
                 return
 
             if cmd in ("en", "enable", "start"):
-                ok, resp = self._emit_captured(mt.tx_write_u16, client, mt.REG_RUN_CMD, 1, show_raw=show_raw)
+                ok, resp = self._call_mcli(mcli.tx_write_u16, client, mt.REG_RUN_CMD, 1, show_raw=show_raw, slave_id=sid)
                 self.sig_output.emit("ok" if ok else "err", "✓ 电机使能 (RUN_CMD=1)" if ok else f"✖ 使能失败: {resp}")
                 return
 
             if cmd in ("dis", "disable", "stop"):
-                ok, resp = self._emit_captured(mt.tx_write_u16, client, mt.REG_RUN_CMD, 0, show_raw=show_raw)
+                ok, resp = self._call_mcli(mcli.tx_write_u16, client, mt.REG_RUN_CMD, 0, show_raw=show_raw, slave_id=sid)
                 self.sig_output.emit("ok" if ok else "err", "✓ 电机停机 (RUN_CMD=0)" if ok else f"✖ 停机失败: {resp}")
                 return
 
             if cmd in ("clr", "faultclr"):
-                ok, resp = self._emit_captured(mt.tx_write_u16, client, mt.REG_FAULT_CLR, 1, show_raw=show_raw)
+                ok, resp = self._call_mcli(mcli.tx_write_u16, client, mt.REG_FAULT_CLR, 1, show_raw=show_raw, slave_id=sid)
                 self.sig_output.emit("ok" if ok else "err", "✓ 已触发故障复位" if ok else f"✖ 故障复位被拒绝(仅 FAULT 态可写): {resp}")
                 return
 
             if cmd == "mode":
                 if len(parts) == 1:
-                    ok, regs, resp = self._emit_captured(mt.tx_read_regs, client, mt.REG_CTRL_MODE, 2, show_raw=show_raw)
+                    ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_CTRL_MODE, 2, show_raw=show_raw, slave_id=sid)
                     if ok and regs is not None:
                         m = mt.regs_to_u32(regs[0], regs[1])
                         self.sig_output.emit("ok", f"CTRL_MODE = {m} ({mt.CTRL_MODE_NAMES.get(m, 'UNKNOWN')})")
@@ -639,7 +647,7 @@ class ModbusCliWidget(QWidget):
                 else:
                     tok = parts[1].lower()
                     m = mt.CTRL_MODE_ALIASES[tok] if tok in mt.CTRL_MODE_ALIASES else mt.parse_uint(tok)
-                    ok, resp = self._emit_captured(mt.tx_write_u16, client, mt.REG_CTRL_MODE, m, show_raw=show_raw)
+                    ok, resp = self._call_mcli(mcli.tx_write_u16, client, mt.REG_CTRL_MODE, m, show_raw=show_raw, slave_id=sid)
                     if ok:
                         self.sig_board_cmd_written.emit(mt.REG_CTRL_MODE, m)
                     self.sig_output.emit(
@@ -650,7 +658,7 @@ class ModbusCliWidget(QWidget):
 
             if cmd in ("stopmode", "stop_mode"):
                 if len(parts) == 1:
-                    ok, regs, resp = self._emit_captured(mt.tx_read_regs, client, mt.REG_STOP_MODE, 2, show_raw=show_raw)
+                    ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_STOP_MODE, 2, show_raw=show_raw, slave_id=sid)
                     if ok and regs is not None:
                         v = mt.regs_to_u32(regs[0], regs[1])
                         self.sig_output.emit("ok", f"STOP_MODE = {v} ({mt.STOP_MODE_NAMES.get(v, 'UNKNOWN')})")
@@ -659,7 +667,7 @@ class ModbusCliWidget(QWidget):
                 else:
                     tok = parts[1].lower()
                     v = 0 if tok == "free" else (1 if tok == "brake" else mt.parse_uint(tok))
-                    ok, resp = self._emit_captured(mt.tx_write_u16, client, mt.REG_STOP_MODE, v, show_raw=show_raw)
+                    ok, resp = self._call_mcli(mcli.tx_write_u16, client, mt.REG_STOP_MODE, v, show_raw=show_raw, slave_id=sid)
                     if ok:
                         self.sig_board_cmd_written.emit(mt.REG_STOP_MODE, v)
                     self.sig_output.emit(
@@ -678,7 +686,7 @@ class ModbusCliWidget(QWidget):
                     return
                 sync_addr = sync_obj.addr if sync_obj is not None else mt.REG_SPD_SYNC_MODE
                 if len(parts) == 1:
-                    ok, regs, resp = self._emit_captured(mt.tx_read_regs, client, sync_addr, 2, show_raw=show_raw)
+                    ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, sync_addr, 2, show_raw=show_raw, slave_id=sid)
                     if ok and regs is not None:
                         v = mt.regs_to_u32(regs[0], regs[1])
                         self.sig_output.emit("ok", f"SPD_SYNC_MODE (0x{sync_addr:04X}) = {v} ({mt.SPD_SYNC_MODE_NAMES.get(v, 'UNKNOWN')})")
@@ -686,7 +694,7 @@ class ModbusCliWidget(QWidget):
                         self.sig_output.emit("err", f"✖ 读取失败: {resp}")
                 else:
                     v = mt.parse_uint(parts[1])
-                    ok, resp = self._emit_captured(mt.tx_write_u16, client, sync_addr, v, show_raw=show_raw)
+                    ok, resp = self._call_mcli(mcli.tx_write_u16, client, sync_addr, v, show_raw=show_raw, slave_id=sid)
                     if ok:
                         self.sig_board_cmd_written.emit(sync_addr, v)
                     self.sig_output.emit(
@@ -697,7 +705,7 @@ class ModbusCliWidget(QWidget):
 
             if cmd == "telem":
                 if len(parts) == 1:
-                    ok, regs, resp = self._emit_captured(mt.tx_read_regs, client, mt.REG_TELEM_GROUP, 2, show_raw=show_raw)
+                    ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_TELEM_GROUP, 2, show_raw=show_raw, slave_id=sid)
                     if ok and regs is not None:
                         g = mt.regs_to_u32(regs[0], regs[1])
                         self.sig_output.emit("ok", f"TELEM_GROUP = {g} ({mt.TELEM_GROUP_NAMES.get(g, 'CUSTOM')})")
@@ -705,7 +713,7 @@ class ModbusCliWidget(QWidget):
                         self.sig_output.emit("err", f"✖ 读取失败: {resp}")
                 else:
                     g = mt.parse_uint(parts[1])
-                    ok, resp = self._emit_captured(mt.tx_write_u16, client, mt.REG_TELEM_GROUP, g, show_raw=show_raw)
+                    ok, resp = self._call_mcli(mcli.tx_write_u16, client, mt.REG_TELEM_GROUP, g, show_raw=show_raw, slave_id=sid)
                     if ok:
                         self.sig_output.emit("ok", f"✓ 遥测组 → {g} ({mt.TELEM_GROUP_NAMES.get(g, 'CUSTOM')})")
                         self.sig_telem_changed.emit(g, -1)
@@ -715,7 +723,7 @@ class ModbusCliWidget(QWidget):
 
             if cmd == "div":
                 if len(parts) == 1:
-                    ok, regs, resp = self._emit_captured(mt.tx_read_regs, client, mt.REG_TELEM_DIV, 2, show_raw=show_raw)
+                    ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_TELEM_DIV, 2, show_raw=show_raw, slave_id=sid)
                     if ok and regs is not None:
                         d = mt.regs_to_u32(regs[0], regs[1])
                         self.sig_output.emit("ok", f"TELEM_DIV = {d}")
@@ -723,7 +731,7 @@ class ModbusCliWidget(QWidget):
                         self.sig_output.emit("err", f"✖ 读取失败: {resp}")
                 else:
                     d = mt.parse_uint(parts[1])
-                    ok, resp = self._emit_captured(mt.tx_write_u16, client, mt.REG_TELEM_DIV, d, show_raw=show_raw)
+                    ok, resp = self._call_mcli(mcli.tx_write_u16, client, mt.REG_TELEM_DIV, d, show_raw=show_raw, slave_id=sid)
                     if ok:
                         self.sig_output.emit("ok", f"✓ 遥测分频 → {d}")
                         self.sig_telem_changed.emit(-1, d)
@@ -733,7 +741,7 @@ class ModbusCliWidget(QWidget):
 
             if cmd in ("spd", "speed"):
                 if len(parts) == 1:
-                    ok, regs, resp = self._emit_captured(mt.tx_read_regs, client, mt.REG_SPD_OBS, 2, show_raw=show_raw)
+                    ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_SPD_OBS, 2, show_raw=show_raw, slave_id=sid)
                     if ok and regs is not None:
                         v32 = mt.regs_to_u32(regs[0], regs[1])
                         self.sig_output.emit("ok", f"SPD_FBK = {mt.format_od_value(mt.REG_SPD_OBS, v32)}")
@@ -742,7 +750,7 @@ class ModbusCliWidget(QWidget):
                 else:
                     val_pu = float(parts[1])
                     q16 = mt.float_to_q16(val_pu)
-                    ok, resp = self._emit_captured(mt.tx_write_u32, client, mt.REG_SPD_TARGET, q16, show_raw=show_raw)
+                    ok, resp = self._call_mcli(mcli.tx_write_u32, client, mt.REG_SPD_TARGET, q16, show_raw=show_raw, slave_id=sid)
                     if ok:
                         self.sig_board_cmd_written.emit(mt.REG_SPD_TARGET, q16 & 0xFFFFFFFF)
                     self.sig_output.emit(
@@ -752,7 +760,7 @@ class ModbusCliWidget(QWidget):
                 return
 
             if cmd == "vbus":
-                ok, regs, resp = self._emit_captured(mt.tx_read_regs, client, mt.REG_VBUS_FBK, 2, show_raw=show_raw)
+                ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_VBUS_FBK, 2, show_raw=show_raw, slave_id=sid)
                 if ok and regs is not None:
                     v32 = mt.regs_to_u32(regs[0], regs[1])
                     self.sig_output.emit("ok", f"VBUS_FBK = {mt.format_od_value(mt.REG_VBUS_FBK, v32)}")
@@ -767,7 +775,9 @@ class ModbusCliWidget(QWidget):
                 ud_pu, uq_pu = float(parts[1]), float(parts[2])
                 ud_lo, ud_hi = mt.s32_to_regs(mt.float_to_q16(ud_pu))
                 uq_lo, uq_hi = mt.s32_to_regs(mt.float_to_q16(uq_pu))
-                ok, resp = self._emit_captured(mt.tx_write_multi, client, mt.REG_UD_SHADOW, [ud_lo, ud_hi, uq_lo, uq_hi, 1, 0], show_raw=show_raw)
+                ok, resp = self._call_mcli(
+                    mcli.tx_write_multi, client, mt.REG_UD_SHADOW, [ud_lo, ud_hi, uq_lo, uq_hi, 1, 0], show_raw=show_raw, slave_id=sid
+                )
                 self.sig_output.emit("ok" if ok else "err", f"✓ 原子同步 Ud={ud_pu:+.4f}, Uq={uq_pu:+.4f} PU" if ok else f"✖ 下发失败: {resp}")
                 return
 
@@ -778,24 +788,26 @@ class ModbusCliWidget(QWidget):
                 id_pu, iq_pu = float(parts[1]), float(parts[2])
                 id_lo, id_hi = mt.s32_to_regs(mt.float_to_q16(id_pu))
                 iq_lo, iq_hi = mt.s32_to_regs(mt.float_to_q16(iq_pu))
-                ok1, resp1 = self._emit_captured(mt.tx_write_multi, client, mt.REG_ID_SHADOW, [id_lo, id_hi, iq_lo, iq_hi], show_raw=show_raw)
+                ok1, resp1 = self._call_mcli(
+                    mcli.tx_write_multi, client, mt.REG_ID_SHADOW, [id_lo, id_hi, iq_lo, iq_hi], show_raw=show_raw, slave_id=sid
+                )
                 if not ok1:
                     self.sig_output.emit("err", f"✖ 写 Id/Iq 影子失败: {resp1}")
                     return
-                ok2, resp2 = self._emit_captured(mt.tx_write_u16, client, mt.REG_SYNC_TOKEN, 1, show_raw=show_raw)
+                ok2, resp2 = self._call_mcli(mcli.tx_write_u16, client, mt.REG_SYNC_TOKEN, 1, show_raw=show_raw, slave_id=sid)
                 self.sig_output.emit("ok" if ok2 else "err", f"✓ 同步生效 Id={id_pu:+.4f}, Iq={iq_pu:+.4f} PU" if ok2 else f"✖ SyncToken 失败: {resp2}")
                 return
 
             if cmd == "vf":
                 if len(parts) < 2:
-                    ok, regs, resp = self._emit_captured(mt.tx_read_regs, client, mt.REG_VF_STEP, 2, show_raw=show_raw)
+                    ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_VF_STEP, 2, show_raw=show_raw, slave_id=sid)
                     if ok and regs is not None:
                         self.sig_output.emit("ok", f"VF_STEP = {mt.format_od_value(mt.REG_VF_STEP, mt.regs_to_u32(regs[0], regs[1]))}")
                     else:
                         self.sig_output.emit("err", f"✖ 读取失败: {resp}")
                 else:
                     val_pu = float(parts[1])
-                    ok, resp = self._emit_captured(mt.tx_write_u32, client, mt.REG_VF_STEP, mt.float_to_q16(val_pu), show_raw=show_raw)
+                    ok, resp = self._call_mcli(mcli.tx_write_u32, client, mt.REG_VF_STEP, mt.float_to_q16(val_pu), show_raw=show_raw, slave_id=sid)
                     self.sig_output.emit("ok" if ok else "err", f"✓ VF_STEP ← {val_pu:+.5f}" if ok else f"✖ 写入失败: {resp}")
                 return
 
@@ -804,13 +816,13 @@ class ModbusCliWidget(QWidget):
                     self.sig_output.emit("err", "✖ 用法: pos <ticks>")
                     return
                 ticks = int(parts[1], 0)
-                ok, resp = self._emit_captured(mt.tx_write_u32, client, mt.REG_POS_TARGET, ticks, show_raw=show_raw)
+                ok, resp = self._call_mcli(mcli.tx_write_u32, client, mt.REG_POS_TARGET, ticks, show_raw=show_raw, slave_id=sid)
                 self.sig_output.emit("ok" if ok else "err", f"✓ POS_TARGET ← {ticks} ticks" if ok else f"✖ 写入失败: {resp}")
                 return
 
             if cmd in ("lock", "unlock", "freeze"):
                 lv = {"unlock": 0, "lock": 1, "freeze": 2}[cmd]
-                ok, resp = self._emit_captured(mt.tx_write_u16, client, mt.REG_LOCK_CTRL, lv, show_raw=show_raw)
+                ok, resp = self._call_mcli(mcli.tx_write_u16, client, mt.REG_LOCK_CTRL, lv, show_raw=show_raw, slave_id=sid)
                 self.sig_output.emit("ok" if ok else "err", f"✓ 协议安全锁 → {cmd.upper()} ({lv})" if ok else f"✖ 锁控失败: {resp}")
                 return
 

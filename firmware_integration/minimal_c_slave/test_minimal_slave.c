@@ -229,6 +229,26 @@ int main(void)
     rlen = PMSM_WB_HandleModbusFrame(&slave, req, _AppendCrc(req, 11U), resp, sizeof(resp));
     assert((rlen == 8U) && (params.NvmSaveCount == 1U));
 
+    /* 5b. 纯 RAM / 无软复位裁剪：清零 SYS_NVM 与 SYS_RESET 位后必须返回 0x02 且不触发回调 */
+    {
+        uint32_t orig_caps = slave.Sys.ChanCaps;
+        slave.Sys.ChanCaps &= ~(PMSM_WB_CHAN_SYS_NVM | PMSM_WB_CHAN_SYS_RESET);
+
+        req[0] = 1U; req[1] = 0x10U; req[2] = 0x01U; req[3] = 0x1EU;
+        req[4] = 0x00U; req[5] = 0x02U; req[6] = 0x04U;
+        req[7] = 0x00U; req[8] = 0x01U; req[9] = 0xA5U; req[10] = 0x5AU;
+        rlen = PMSM_WB_HandleModbusFrame(&slave, req, _AppendCrc(req, 11U), resp, sizeof(resp));
+        assert((rlen == 5U) && (resp[1] == 0x90U) && (resp[2] == PMSM_WB_EXC_ILLEGAL_ADDR));
+        assert(params.NvmSaveCount == 1U);
+
+        req[7] = 0x00U; req[8] = 0x02U; req[9] = 0xA5U; req[10] = 0x5AU;
+        rlen = PMSM_WB_HandleModbusFrame(&slave, req, _AppendCrc(req, 11U), resp, sizeof(resp));
+        assert((rlen == 5U) && (resp[1] == 0x90U) && (resp[2] == PMSM_WB_EXC_ILLEGAL_ADDR));
+        assert(params.SoftResetCount == 0U);
+
+        slave.Sys.ChanCaps = orig_caps;
+    }
+
     /* 6. DATA / LOG `?PMSM:ID\n` 探针识别与应答构造 */
     {
         const char *probe = "noise?PMSM:ID\n";

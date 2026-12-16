@@ -10,15 +10,15 @@ PMSM Workbench — Tab 4 台架标定与分级功能验收台 (默认单口 CMD 
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 import sys
 import threading
 import traceback
-from typing import Any, Callable, Iterator
+from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -46,55 +46,9 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 import _bench_comm as bc  # noqa: E402
-import _bench_suite as bs  # noqa: E402
 from workbench.comm_hub import ModbusService  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
-
-
-# =============================================================================
-# 线程隔离 stdout 路由（仅捕获台架工作线程内的 print，零干扰主线程与其他模块）
-# =============================================================================
-class _ThreadStdoutRouter:
-    _lock = threading.Lock()
-    _installed = False
-    _orig_stdout: Any = None
-    _local = threading.local()
-
-    @classmethod
-    def _ensure_installed(cls) -> None:
-        with cls._lock:
-            if not cls._installed:
-                cls._orig_stdout = sys.stdout
-                sys.stdout = cls()  # type: ignore[assignment]
-                cls._installed = True
-
-    def write(self, data: str) -> int:
-        sink: Callable[[str], None] | None = getattr(self._local, "sink", None)
-        if sink is not None:
-            sink(data)
-            return len(data)
-        if self._orig_stdout is not None:
-            return int(self._orig_stdout.write(data))
-        return len(data)
-
-    def flush(self) -> None:
-        sink: Callable[[str], None] | None = getattr(self._local, "sink", None)
-        if sink is None and self._orig_stdout is not None:
-            self._orig_stdout.flush()
-
-    def isatty(self) -> bool:
-        return False
-
-    @classmethod
-    @contextmanager
-    def capture(cls, sink: Callable[[str], None]) -> Iterator[None]:
-        cls._ensure_installed()
-        prev = getattr(cls._local, "sink", None)
-        cls._local.sink = sink
-        try:
-            yield
-        finally:
-            cls._local.sink = prev
+from workbench.ui_utils import ThreadStdoutRouter  # noqa: E402
 
 
 # =============================================================================
@@ -111,7 +65,7 @@ _PRESET_ITEMS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-class _QtBenchUIAdapter(bs.BenchUIAdapter):
+class _QtBenchUIAdapter:
     """将 _bench_suite.BenchRunner 的阻塞询问与进度回调安全桥接到 Qt 主线程。"""
 
     def __init__(self, widget: BenchWidget) -> None:
@@ -208,7 +162,7 @@ class BenchWidget(QWidget):
     sig_live_status = Signal(str)
     sig_calib_macros = Signal(str)
     sig_passive_monitor = Signal(bool, str)
-    sig_prompt_req = Signal(str, list, list, bool)
+    sig_prompt_req = Signal(str, object, object, bool)
     sig_run_done = Signal(bool, str)
 
     def __init__(self, modbus: ModbusService, parent: QWidget | None = None) -> None:
@@ -222,7 +176,12 @@ class BenchWidget(QWidget):
         self._results: list[bc.CaseResult] = []
         self._gate_buttons: list[QPushButton] = []
         self._gate_is_motion = False
-        self._log_chunks: list[str] = []
+        self._log_chunks: deque[str] = deque(maxlen=4000)
+        self._log_pending: list[str] = []
+        self._log_flush_timer = QTimer(self)
+        self._log_flush_timer.setSingleShot(True)
+        self._log_flush_timer.setInterval(50)
+        self._log_flush_timer.timeout.connect(self._flush_log_pending)
 
         self.sig_log.connect(self._on_log_text)
         self.sig_stage.connect(self._on_stage_changed)
@@ -553,6 +512,8 @@ class BenchWidget(QWidget):
             QMessageBox.warning(self, "驱动未就绪", "Modbus 驱动实例为空，请重新连接 CMD 串口。")
             return
 
+        import _bench_suite as bs  # 按需延迟导入，降低软件冷启动开销
+
         key = str(self.cb_preset.currentData() or "static")
         spec = self.ed_custom.text().strip() if key == "custom" else key
         try:
@@ -576,6 +537,8 @@ class BenchWidget(QWidget):
         self._row_by_case.clear()
         self._results.clear()
         self._log_chunks.clear()
+        self._log_pending.clear()
+        self._log_flush_timer.stop()
         self.tbl_cases.setRowCount(0)
         self.txt_log.clear()
         self.txt_macros.clear()
@@ -599,9 +562,9 @@ class BenchWidget(QWidget):
         def _worker() -> None:
             all_ok = False
             summary_msg = ""
-            runner: bs.BenchRunner | None = None
+            runner: Any = None
             try:
-                with _ThreadStdoutRouter.capture(lambda s: self.sig_log.emit(s)):
+                with ThreadStdoutRouter.capture(lambda s: self.sig_log.emit(s)):
                     runner = bs.BenchRunner(drv, None, args, ui=adapter)
                     ok_snap, msg_snap = runner.capture_snapshot()
                     if not ok_snap:
@@ -623,7 +586,7 @@ class BenchWidget(QWidget):
             finally:
                 if runner is not None and runner.snap is not None:
                     try:
-                        with _ThreadStdoutRouter.capture(lambda s: self.sig_log.emit(s)):
+                        with ThreadStdoutRouter.capture(lambda s: self.sig_log.emit(s)):
                             runner.restore_snapshot()
                     except Exception:
                         pass
@@ -640,9 +603,18 @@ class BenchWidget(QWidget):
         if not text:
             return
         self._log_chunks.append(text)
+        self._log_pending.append(text)
+        if not self._log_flush_timer.isActive():
+            self._log_flush_timer.start()
+
+    def _flush_log_pending(self) -> None:
+        if not self._log_pending:
+            return
+        batch = "".join(self._log_pending)
+        self._log_pending.clear()
         cur = self.txt_log.textCursor()
         cur.movePosition(QTextCursor.MoveOperation.End)
-        cur.insertText(text)
+        cur.insertText(batch)
         self.txt_log.setTextCursor(cur)
         self.txt_log.ensureCursorVisible()
 
@@ -763,6 +735,8 @@ class BenchWidget(QWidget):
             self._adapter.resolve_prompt(key)
 
     def _on_run_done(self, all_ok: bool, summary_msg: str) -> None:
+        self._log_flush_timer.stop()
+        self._flush_log_pending()
         self._running = False
         self._adapter = None
         self._hide_gate_bar()
@@ -775,6 +749,8 @@ class BenchWidget(QWidget):
         self.sig_finished.emit(all_ok, summary_msg)
 
     def _on_clear_log(self) -> None:
+        self._log_flush_timer.stop()
+        self._log_pending.clear()
         self._log_chunks.clear()
         self.txt_log.clear()
 

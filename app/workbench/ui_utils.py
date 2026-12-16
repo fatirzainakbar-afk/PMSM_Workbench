@@ -18,11 +18,13 @@ PMSM Workbench — 公共 UI 安全、通道门控与权威确认控件
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QFocusEvent, QKeyEvent
@@ -476,7 +478,7 @@ def diagnose_write_rejection(
         else (f"域 {eff_zone}" if eff_zone is not None else None)
     )
     eff_role = prof_obj.role if prof_obj is not None else None
-    eff_dtype = prof_obj.dtype if prof_obj is not None else (fallback_meta.fmt if fallback_meta is not None else None)
+    eff_dtype = prof_obj.dtype if prof_obj is not None else (fallback_meta.dtype if fallback_meta is not None else None)
     eff_when = prof_obj.when if prof_obj is not None else None
     eff_stop_only = (
         bool(prof_obj.stop_only)
@@ -617,7 +619,13 @@ def diagnose_write_rejection(
         if addr in (mt.REG_TELEM_GROUP, mt.REG_TELEM_DIV):
             return (
                 f"设置遥测配置 {reg_label} 被固件拒绝 (异常 0x02 未启用)。\n\n"
-                f"原因：当前固件未开启开发者高频遥测旁路 (APP_DEV_TELEM_ENABLE=0)。"
+                f"原因：当前固件未开启高速遥测旁路 (`0xFE0A` 未声明 DATA_TELEM 能力)。"
+            )
+        if addr == mt.REG_SYS_CMD:
+            return (
+                f"执行系统维护命令 ({reg_label}) 被拒绝 (异常 0x02 未启用)。\n\n"
+                f"原因：当前固件未启用片上 NVM 存盘或软件复位服务 (`0xFE0A SYS_CHAN_CAPS` 未声明或 `0x011E` 未映射)。\n"
+                f"提示：若固件为纯 RAM 调参模式，可使用「导出快照 / 对比快照」在本地保存与一键恢复参数。"
             )
         return f"写入 {reg_label} 被固件拒绝 (异常 0x02 非法地址/只读/未激活)：寄存器未映射、只读或当前分支未激活。"
 
@@ -647,3 +655,71 @@ def decode_caps_summary(caps: int) -> str:
     if prot:
         parts.append("保护:" + "/".join(prot))
     return "  ·  ".join(parts) if parts else f"0x{caps:08X}"
+
+
+# -----------------------------------------------------------------------------
+# QSS 状态键缓存辅助 (避免高频轮询重复触发 Qt 样式表重解析)
+# -----------------------------------------------------------------------------
+def set_style_cached(widget: QWidget, cache_key: Any, qss: str) -> bool:
+    """仅当样式状态键发生变化时才调用 widget.setStyleSheet(qss)，显著降低周期轮询 CPU 开销。"""
+    if getattr(widget, "_wb_qss_cache_key", None) == cache_key:
+        return False
+    setattr(widget, "_wb_qss_cache_key", cache_key)
+    widget.setStyleSheet(qss)
+    return True
+
+
+# -----------------------------------------------------------------------------
+# 进程内唯一线程隔离 stdout 路由 (仅捕获登记工作线程 print，零干扰其他线程)
+# -----------------------------------------------------------------------------
+class ThreadStdoutRouter:
+    """线程局部 stdout 分流器：单次安装到 sys.stdout，按线程独立捕获 print 输出。"""
+
+    _lock = threading.Lock()
+    _installed = False
+    _orig_stdout: Any = None
+    _local = threading.local()
+
+    @classmethod
+    def _ensure_installed(cls) -> None:
+        with cls._lock:
+            if not cls._installed:
+                cls._orig_stdout = sys.stdout
+                sys.stdout = cls()  # type: ignore[assignment]
+                cls._installed = True
+
+    @property
+    def encoding(self) -> str:
+        return str(getattr(self._orig_stdout, "encoding", "utf-8") or "utf-8")
+
+    @property
+    def errors(self) -> str:
+        return str(getattr(self._orig_stdout, "errors", "replace") or "replace")
+
+    def write(self, data: str) -> int:
+        sink: Callable[[str], None] | None = getattr(self._local, "sink", None)
+        if sink is not None:
+            sink(data)
+            return len(data)
+        if self._orig_stdout is not None:
+            return int(self._orig_stdout.write(data))
+        return len(data)
+
+    def flush(self) -> None:
+        sink: Callable[[str], None] | None = getattr(self._local, "sink", None)
+        if sink is None and self._orig_stdout is not None:
+            self._orig_stdout.flush()
+
+    def isatty(self) -> bool:
+        return False
+
+    @classmethod
+    @contextmanager
+    def capture(cls, sink: Callable[[str], None]) -> Iterator[None]:
+        cls._ensure_installed()
+        prev = getattr(cls._local, "sink", None)
+        cls._local.sink = sink
+        try:
+            yield
+        finally:
+            cls._local.sink = prev

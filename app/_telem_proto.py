@@ -62,6 +62,7 @@ MAIN_STATE_NAMES: dict[int, str] = {
     5: "RUN",
     6: "RAMPDN",
     7: "FAULT",
+    8: "ALIGN",
 }
 
 
@@ -76,6 +77,7 @@ def _build_crc16_table() -> tuple[int, ...]:
 
 
 _CRC16_LUT = _build_crc16_table()
+_CRC16_LUT_NP = np.array(_CRC16_LUT, dtype=np.uint16)
 
 
 def crc16_modbus(data: bytes | bytearray | memoryview) -> int:
@@ -84,6 +86,19 @@ def crc16_modbus(data: bytes | bytearray | memoryview) -> int:
     lut = _CRC16_LUT
     for b in data:
         crc = (crc >> 8) ^ lut[(crc ^ b) & 0xFF]
+    return crc
+
+
+def crc16_modbus_batch(body_u8: np.ndarray) -> np.ndarray:
+    """向量化批量计算 `(N, M)` uint8 矩阵每行 CRC16-Modbus（供 20 kHz USB-CDC 帧块快路径使用）。"""
+    n_rows = int(body_u8.shape[0])
+    if n_rows == 0:
+        return np.empty(0, dtype=np.uint16)
+    crc = np.full(n_rows, 0xFFFF, dtype=np.uint16)
+    lut = _CRC16_LUT_NP
+    n_cols = int(body_u8.shape[1])
+    for col in range(n_cols):
+        crc = (crc >> np.uint16(8)) ^ lut[(crc ^ body_u8[:, col].astype(np.uint16)) & np.uint16(0xFF)]
     return crc
 
 

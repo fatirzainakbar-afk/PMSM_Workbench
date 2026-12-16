@@ -66,8 +66,8 @@ class _PluginRunWorker(QThread):
 
     sig_log = Signal(str)
     sig_progress = Signal(int, int, str)
-    sig_run_done = Signal(dict)
-    sig_finished = Signal(str, list, str)  # out_dir, runs, fatal_error
+    sig_run_done = Signal(object)
+    sig_finished = Signal(str, object, str)  # out_dir, runs, fatal_error
 
     def __init__(
         self,
@@ -93,7 +93,7 @@ class _PluginRunWorker(QThread):
         out_dir = ap.measurements_dir() / f"{stamp}_wb_{safe_tag}"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        foc_hz = float(getattr(self._telem, "_fs_foc_hz", 0.0) or 0.0)
+        foc_hz = float(getattr(self._telem, "fs_foc_hz", 0.0) or 0.0)
         if foc_hz <= 0.0:
             foc_hz = tc._read_default_foc_freq_hz()
         ctx = ExperimentContext(
@@ -147,6 +147,8 @@ class ExperimentStudioWidget(QWidget):
     sig_status = Signal(str)
     sig_queue_finished = Signal()
     sig_plugins_changed = Signal(int)
+    _sig_probe_done = Signal(int, str, bool, object, object)     # req_id, exp_id, silent, cur_params, snap
+    _sig_prestart_done = Signal(int, str, object, object)        # req_id, exp_id, params, snap
 
     _BASE_COLS: tuple[tuple[str, str], ...] = (
         ("label", "运行标签"),
@@ -170,7 +172,11 @@ class ExperimentStudioWidget(QWidget):
         self._last_out_dir = ""
         self._worker: _PluginRunWorker | None = None
         self._link_mask = LINK_NONE
+        self._probe_req_id = 0
+        self._prestart_pending = False
 
+        self._sig_probe_done.connect(self._on_probe_done)
+        self._sig_prestart_done.connect(self._on_prestart_done)
         self._build_ui()
         self.apply_theme(current_theme())
         self.reload_plugins(initial=True)
@@ -589,7 +595,7 @@ class ExperimentStudioWidget(QWidget):
             return tc._read_snapshot(drv)
 
     def probe_and_recommend(self, *, silent: bool = False) -> None:
-        """读取板卡当前参数，调用当前工况插件 recommend_params() 自动推算并回填推荐值。"""
+        """后台异步读取板卡当前参数，调用当前工况插件 recommend_params() 自动推算并回填推荐值（零阻塞主线程）。"""
         exp = self._current_exp
         if exp is None:
             return
@@ -604,7 +610,37 @@ class ExperimentStudioWidget(QWidget):
             if not silent:
                 QMessageBox.warning(self, "参数错误", err_p)
             return
-        snap = self._read_sys_snapshot()
+
+        self._probe_req_id += 1
+        req_id = self._probe_req_id
+        exp_id = exp.exp_id
+        self.lbl_sys_hint.setText("正在读取板卡参数并推算推荐值...")
+
+        def _worker() -> None:
+            try:
+                snap = self._read_sys_snapshot()
+            except Exception:
+                snap = {}
+            try:
+                self._sig_probe_done.emit(req_id, exp_id, silent, cur_params, snap)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="wb-studio-probe", daemon=True).start()
+
+    def _on_probe_done(
+        self,
+        req_id: int,
+        exp_id: str,
+        _silent: bool,
+        cur_params: dict[str, Any],
+        snap: dict[str, Any],
+    ) -> None:
+        if req_id != self._probe_req_id or self.is_running():
+            return
+        exp = self._current_exp
+        if exp is None or exp.exp_id != exp_id:
+            return
         rec, reason = exp.recommend_params(snap, cur_params)
         if rec:
             self.apply_params(rec)
@@ -617,7 +653,7 @@ class ExperimentStudioWidget(QWidget):
     def set_link_state(self, link_mask: int) -> None:
         """由全局 LinkGate 驱动：按 CMD / DATA 建链状态精确门控推荐与启动按钮。"""
         self._link_mask = int(link_mask)
-        running = self.is_running()
+        running = self.is_running() or self._prestart_pending
         has_cmd = bool(link_mask & LINK_CMD)
         has_both = (link_mask & (LINK_CMD | LINK_DATA)) == (LINK_CMD | LINK_DATA)
         self.btn_recommend.setEnabled(has_cmd and not running)
@@ -631,6 +667,7 @@ class ExperimentStudioWidget(QWidget):
             "按当前配置启动自动化科研工况采集" if has_both else format_missing_links(link_mask, LINK_CMD | LINK_DATA)
         )
         if not has_cmd:
+            self._probe_req_id += 1
             self.lbl_sys_hint.setText("未连接 CMD (Modbus) 串口 — 连接后将自动读取板卡参数并给出推荐采样时长")
 
     def apply_live_acc_dec(self, acc_pu: float, dec_pu: float) -> None:
@@ -660,7 +697,7 @@ class ExperimentStudioWidget(QWidget):
 
     def _on_start(self) -> None:
         exp = self._current_exp
-        if exp is None:
+        if exp is None or self._prestart_pending or self.is_running():
             return
         if not self._modbus.is_connected() or not self._telem.is_connected():
             QMessageBox.warning(self, "串口未就绪", "请先在顶部同时连接 CMD (Modbus) 与 DATA (USB遥测) 串口。")
@@ -674,8 +711,38 @@ class ExperimentStudioWidget(QWidget):
             QMessageBox.warning(self, "参数校验未通过", err_v)
             return
 
-        # 发波前核查当前板卡加减速度/限幅与采数时长是否匹配，防截断返工
-        snap = self._read_sys_snapshot()
+        # 后台异步核查当前板卡加减速度/限幅与采数时长是否匹配，绝不卡死主线程
+        self._probe_req_id += 1
+        req_id = self._probe_req_id
+        exp_id = exp.exp_id
+        self._prestart_pending = True
+        self.btn_start.setEnabled(False)
+        self.btn_recommend.setEnabled(False)
+        self.lbl_sys_hint.setText("正在读取板卡参数做发波前时序核查...")
+
+        def _worker() -> None:
+            try:
+                snap = self._read_sys_snapshot()
+            except Exception:
+                snap = {}
+            try:
+                self._sig_prestart_done.emit(req_id, exp_id, params, snap)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="wb-studio-prestart", daemon=True).start()
+
+    def _on_prestart_done(self, req_id: int, exp_id: str, params: dict[str, Any], snap: dict[str, Any]) -> None:
+        self._prestart_pending = False
+        exp = self._current_exp
+        if req_id != self._probe_req_id or exp is None or exp.exp_id != exp_id or self.is_running():
+            self.set_link_state(self._link_mask)
+            return
+        if not self._modbus.is_connected() or not self._telem.is_connected():
+            self.set_link_state(self._link_mask)
+            QMessageBox.warning(self, "串口未就绪", "请先在顶部同时连接 CMD (Modbus) 与 DATA (USB遥测) 串口。")
+            return
+
         warns = exp.check_timing_warnings(snap, params)
         rec_overrides, rec_reason = exp.recommend_params(snap, params)
         if rec_reason:
@@ -699,6 +766,7 @@ class ExperimentStudioWidget(QWidget):
                 box.exec()
                 clicked = box.clickedButton()
                 if clicked == btn_cancel:
+                    self.set_link_state(self._link_mask)
                     return
                 if clicked == btn_apply:
                     self.apply_params(rec_overrides)
@@ -711,6 +779,7 @@ class ExperimentStudioWidget(QWidget):
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 )
                 if reply != QMessageBox.StandardButton.Yes:
+                    self.set_link_state(self._link_mask)
                     return
 
         self._runs.clear()

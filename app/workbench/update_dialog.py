@@ -19,7 +19,7 @@ import time
 from typing import Any
 import webbrowser
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal
 from PySide6.QtGui import QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -86,8 +86,12 @@ def _load_rounded_icon_pixmap(size_px: int = 64, radius_px: int = 14) -> QPixmap
     return out
 
 
-class OtaCheckWorker(QThread):
-    """后台检查更新线程（既供启动静默探测，也供对话框手动触发）。"""
+_ACTIVE_OTA_LOCK = threading.Lock()
+_ACTIVE_OTA_WORKERS: set[QObject] = set()
+
+
+class OtaCheckWorker(QObject):
+    """后台检查更新工作器（基于守护线程，与弹窗生命周期彻底解耦，关闭弹窗绝不触发 QThread 强杀崩溃）。"""
 
     sig_checked = Signal(object)  # ota.UpdateCheckResult
 
@@ -99,49 +103,130 @@ class OtaCheckWorker(QThread):
         timeout_s: float = 8.0,
         parent: Any = None,
     ) -> None:
-        super().__init__(parent)
+        # 故意不绑定 QObject 父子生命周期，避免窗口关闭时提前销毁正在执行阻塞 HTTP 的工作器
+        del parent
+        super().__init__(None)
         self._manifest_url = manifest_url
         self._mirror_prefix = mirror_prefix
         self._timeout_s = timeout_s
+        self._detached = threading.Event()
+        self._thread: threading.Thread | None = None
 
-    def run(self) -> None:
-        res = ota.check_for_updates(
-            current_version=ap.APP_VERSION,
-            manifest_url=self._manifest_url,
-            mirror_prefix=self._mirror_prefix,
-            timeout_s=self._timeout_s,
-        )
-        self.sig_checked.emit(res)
+    def start(self) -> None:
+        if self.isRunning():
+            return
+        with _ACTIVE_OTA_LOCK:
+            _ACTIVE_OTA_WORKERS.add(self)
+        self._thread = threading.Thread(target=self._run, name="wb-ota-check", daemon=True)
+        self._thread.start()
+
+    def isRunning(self) -> bool:
+        th = self._thread
+        return th is not None and th.is_alive()
+
+    def wait(self, timeout_ms: int = 1000) -> bool:
+        th = self._thread
+        if th is None or not th.is_alive():
+            return True
+        th.join(timeout=max(0.0, timeout_ms / 1000.0))
+        return not th.is_alive()
+
+    def detach(self) -> None:
+        """与前端视图解耦，后续网络返回结果静默丢弃。"""
+        self._detached.set()
+        try:
+            self.sig_checked.disconnect()
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        try:
+            res = ota.check_for_updates(
+                current_version=ap.APP_VERSION,
+                manifest_url=self._manifest_url,
+                mirror_prefix=self._mirror_prefix,
+                timeout_s=self._timeout_s,
+            )
+            if not self._detached.is_set() and QCoreApplication.instance() is not None:
+                try:
+                    self.sig_checked.emit(res)
+                except RuntimeError:
+                    pass
+        finally:
+            with _ACTIVE_OTA_LOCK:
+                _ACTIVE_OTA_WORKERS.discard(self)
+            if QCoreApplication.instance() is not None:
+                try:
+                    self.deleteLater()
+                except RuntimeError:
+                    pass
 
 
-class _OtaDownloadWorker(QThread):
-    """后台流式下载 + SHA256 校验线程。"""
+class _OtaDownloadWorker(QObject):
+    """后台流式下载 + SHA256 校验工作器（守护线程解耦，关闭弹窗安全取消不崩溃）。"""
 
     sig_progress = Signal(object, object, float)  # downloaded_bytes, total_bytes, speed_bps
     sig_finished = Signal(bool, str, str)  # ok, local_path_or_empty, error_msg
 
     def __init__(self, info: ota.UpdateInfo, *, mirror_prefix: str = "", parent: Any = None) -> None:
-        super().__init__(parent)
+        del parent
+        super().__init__(None)
         self._info = info
         self._mirror_prefix = mirror_prefix
         self._cancel_evt = threading.Event()
+        self._detached = threading.Event()
+        self._thread: threading.Thread | None = None
         self._t0 = 0.0
         self._last_emit_t = 0.0
+
+    def start(self) -> None:
+        if self.isRunning():
+            return
+        with _ACTIVE_OTA_LOCK:
+            _ACTIVE_OTA_WORKERS.add(self)
+        self._thread = threading.Thread(target=self._run, name="wb-ota-download", daemon=True)
+        self._thread.start()
+
+    def isRunning(self) -> bool:
+        th = self._thread
+        return th is not None and th.is_alive()
+
+    def wait(self, timeout_ms: int = 1000) -> bool:
+        th = self._thread
+        if th is None or not th.is_alive():
+            return True
+        th.join(timeout=max(0.0, timeout_ms / 1000.0))
+        return not th.is_alive()
 
     def cancel(self) -> None:
         self._cancel_evt.set()
 
-    def run(self) -> None:
+    def detach(self) -> None:
+        self._detached.set()
+        self._cancel_evt.set()
+        for sig in (self.sig_progress, self.sig_finished):
+            try:
+                sig.disconnect()
+            except Exception:
+                pass
+
+    def _run(self) -> None:
         self._t0 = time.monotonic()
         self._last_emit_t = 0.0
 
         def _on_prog(done: int, total: int) -> None:
+            if self._detached.is_set():
+                return
             now = time.monotonic()
             if done < total and (now - self._last_emit_t) < 0.08:
                 return
             self._last_emit_t = now
             dt = max(1e-3, now - self._t0)
-            self.sig_progress.emit(done, total, done / dt)
+            if QCoreApplication.instance() is not None:
+                try:
+                    self.sig_progress.emit(done, total, done / dt)
+                except RuntimeError:
+                    pass
 
         try:
             path = ota.download_and_verify(
@@ -150,9 +235,25 @@ class _OtaDownloadWorker(QThread):
                 on_progress=_on_prog,
                 cancel_evt=self._cancel_evt,
             )
-            self.sig_finished.emit(True, str(path), "")
+            if not self._detached.is_set() and QCoreApplication.instance() is not None:
+                try:
+                    self.sig_finished.emit(True, str(path), "")
+                except RuntimeError:
+                    pass
         except Exception as exc:
-            self.sig_finished.emit(False, "", str(exc))
+            if not self._detached.is_set() and QCoreApplication.instance() is not None:
+                try:
+                    self.sig_finished.emit(False, "", str(exc))
+                except RuntimeError:
+                    pass
+        finally:
+            with _ACTIVE_OTA_LOCK:
+                _ACTIVE_OTA_WORKERS.discard(self)
+            if QCoreApplication.instance() is not None:
+                try:
+                    self.deleteLater()
+                except RuntimeError:
+                    pass
 
 
 class UpdateDialog(QDialog):
@@ -674,8 +775,22 @@ class UpdateDialog(QDialog):
             ap.save_ota_prefs(skipped_version=self._result.info.latest_version)
             self.reject()
 
+    def _detach_workers(self) -> None:
+        if self._check_worker is not None:
+            self._check_worker.detach()
+            self._check_worker = None
+        if self._dl_worker is not None:
+            self._dl_worker.detach()
+            self._dl_worker = None
+
+    def accept(self) -> None:
+        self._detach_workers()
+        super().accept()
+
     def reject(self) -> None:
-        if self._dl_worker is not None and self._dl_worker.isRunning():
-            self._dl_worker.cancel()
-            self._dl_worker.wait(1000)
+        self._detach_workers()
         super().reject()
+
+    def closeEvent(self, event: Any) -> None:
+        self._detach_workers()
+        super().closeEvent(event)

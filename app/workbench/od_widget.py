@@ -19,6 +19,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import sys
+import threading
 from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QTimer, Qt, Signal
@@ -52,7 +53,7 @@ import _od_profile as op  # noqa: E402
 import _telem_proto as tp  # noqa: E402
 from workbench.comm_hub import ModbusService  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
-from workbench.ui_utils import LINK_CMD, decode_caps_summary, diagnose_write_rejection  # noqa: E402
+from workbench.ui_utils import LINK_CMD, decode_caps_summary, diagnose_write_rejection, set_style_cached  # noqa: E402
 
 _COL_ADDR = 0
 _COL_ZONE = 1
@@ -155,6 +156,8 @@ class OdParamsWidget(QWidget):
     sig_param_written = Signal(int, object)  # reg_addr, u32_val (object 避免 Bit31=1 触发 PySide6 int32 溢出闪退)
     sig_sys_action = Signal(str, bool, str)  # cmd_name, ok, detail
     sig_profile_changed = Signal(object)  # op.OdProfile | None
+    _sig_refresh_done = Signal(int, bool, bool, object, bool, object, object, str)
+    _sig_nvm_done = Signal(bool, object, str)
 
     def __init__(self, modbus: ModbusService, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -183,6 +186,13 @@ class OdParamsWidget(QWidget):
         self._last_epoch: int | None = None
         self._last_nvm_word: int | None = None
         self._identity: bc.SysIdentity | None = None
+        self._refresh_req_id = 0
+        self._refreshing = False
+        self._nvm_saving = False
+        self._cap_has_nvm: bool | None = None
+        self._cap_has_reset: bool | None = None
+        self._sig_refresh_done.connect(self._on_refresh_done)
+        self._sig_nvm_done.connect(self._on_nvm_done)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -417,6 +427,8 @@ class OdParamsWidget(QWidget):
         status_msg: str = "",
     ) -> list[op.EvaluatedOdObject]:
         """应用外部业务描述文件 (od_profile.json)，按当前 0xFE00 身份动态求值并重构调参表。"""
+        self._refresh_req_id += 1
+        self._refreshing = False
         self._profile = profile
         self._profile_status_kind = status_kind if profile is not None else "none"
         self._hash_mismatch = (profile is not None and status_kind == "hash_mismatch")
@@ -432,7 +444,15 @@ class OdParamsWidget(QWidget):
             self._evaluated = evaluated
             self._entries = {e.addr: e for e in evaluated}
             self._param_metas = [
-                mt.RegMeta(e.addr, e.name, e.access, e.dtype, e.zone, e.desc) for e in evaluated
+                mt.RegMeta(
+                    addr=e.addr,
+                    name=e.name,
+                    zone=e.zone,
+                    access=e.access,
+                    dtype=e.dtype,
+                    desc=e.desc,
+                )
+                for e in evaluated
             ]
             fname = profile.source_path.name if profile.source_path else "od_profile.json"
             self._p_box.setTitle(
@@ -539,9 +559,9 @@ class OdParamsWidget(QWidget):
             )
         else:
             muted_kv = f"font-family:Menlo,monospace; font-size:11.5px; color:{t.text_muted};"
-            self.lbl_state.setStyleSheet(muted_kv)
-            self.lbl_quiesc.setStyleSheet(muted_kv)
-            self.lbl_fault.setStyleSheet(muted_kv)
+            set_style_cached(self.lbl_state, (t.mode, "muted"), muted_kv)
+            set_style_cached(self.lbl_quiesc, (t.mode, "muted"), muted_kv)
+            set_style_cached(self.lbl_fault, (t.mode, "muted"), muted_kv)
         self._update_row_permissions()
         for row_i in range(len(self._param_metas)):
             st_item = self.tbl_params.item(row_i, _COL_STAT)
@@ -634,29 +654,54 @@ class OdParamsWidget(QWidget):
     def _is_state_editable(self) -> bool:
         return self._last_state is None or self._last_state in _PARAM_EDITABLE_STATES
 
+    def _has_nvm_cap(self) -> bool:
+        if self._cap_has_nvm is not None:
+            return self._cap_has_nvm
+        if self._identity is not None and self._identity.chan_caps != 0:
+            return self._identity.has_sys_nvm
+        return True
+
+    def _has_reset_cap(self) -> bool:
+        if self._cap_has_reset is not None:
+            return self._cap_has_reset
+        if self._identity is not None and self._identity.chan_caps != 0:
+            return self._identity.has_sys_reset
+        return True
+
+    def apply_capabilities(self, caps: Any) -> None:
+        """按统一 SessionCapabilities 投影参数配置页按钮显隐与纯 RAM / NVM 展示模式。"""
+        ui = caps.ui
+        self._cap_has_nvm = bool(ui.show_nvm_save_btn)
+        self._cap_has_reset = bool(ui.show_soft_reset_btn)
+        self._update_row_permissions()
+        if self._cmd_connected:
+            self._refresh_nvm_badge(od_epoch=self._last_epoch, nvm_state=self._last_nvm_word)
+
     def _update_row_permissions(self) -> None:
-        """按 CMD 建链态、外部描述文件属性、0xFE22 契约指纹与实时主状态刷新整表「当前权限」列与输入框锁定态。"""
+        """按 CMD 建链态、能力掩码、外部描述文件属性、0xFE22 契约指纹与实时主状态刷新整表权限与按钮显隐。"""
         t = current_theme()
         state_editable = self._is_state_editable()
-        has_nvm_cap = True
-        has_rst_cap = True
-        if self._identity is not None and self._identity.chan_caps != 0:
-            has_nvm_cap = self._identity.has_sys_nvm
-            has_rst_cap = self._identity.has_sys_reset
+        has_nvm_cap = self._has_nvm_cap()
+        has_rst_cap = self._has_reset_cap()
 
-        self.btn_sync.setEnabled(self._cmd_connected)
+        self.btn_sync.setEnabled(self._cmd_connected and not self._refreshing)
+        self.btn_sync.setText("刷新中..." if self._refreshing else "↻ 刷新全部")
         self.btn_sync.setToolTip("读取系统固化档案与当前已载入的业务对象字典参数" if self._cmd_connected else "需先连接 CMD (Modbus) 串口")
-        self.btn_nvm_save.setEnabled(self._cmd_connected and state_editable and has_nvm_cap)
+
+        # 能力缺失时直接隐出按钮；具备能力但在运行态时保留按钮并做安全门控置灰
+        self.btn_nvm_save.setVisible(has_nvm_cap)
+        self.btn_nvm_save.setEnabled(self._cmd_connected and state_editable and has_nvm_cap and not self._nvm_saving)
         self.btn_nvm_save.setToolTip(
             "经 Modbus SYS_CMD (0x011E) 将当前参数持久化至片上 Flash NVM"
-            if (self._cmd_connected and state_editable and has_nvm_cap)
-            else ("当前固件未启用片上 NVM 存盘" if not has_nvm_cap else ("需先连接 CMD (Modbus) 串口" if not self._cmd_connected else "运行态禁止 Flash 擦写，请先停机"))
+            if (self._cmd_connected and state_editable)
+            else ("需先连接 CMD (Modbus) 串口" if not self._cmd_connected else "运行态禁止 Flash 擦写，请先停机")
         )
-        self.btn_soft_reset.setEnabled(self._cmd_connected and state_editable and has_rst_cap)
+        self.btn_soft_reset.setVisible(has_rst_cap)
+        self.btn_soft_reset.setEnabled(self._cmd_connected and state_editable and has_rst_cap and not self._nvm_saving)
         self.btn_soft_reset.setToolTip(
             "经 Modbus SYS_CMD (0x011E) 安全软复位 MCU"
-            if (self._cmd_connected and state_editable and has_rst_cap)
-            else ("当前固件不支持软复位" if not has_rst_cap else ("需先连接 CMD (Modbus) 串口" if not self._cmd_connected else "运行态禁止软复位，请先停机"))
+            if (self._cmd_connected and state_editable)
+            else ("需先连接 CMD (Modbus) 串口" if not self._cmd_connected else "运行态禁止软复位，请先停机")
         )
 
         self._populating = True
@@ -700,7 +745,7 @@ class OdParamsWidget(QWidget):
                     ed.setStyleSheet(_edit_style("locked", t))
                 else:
                     if entry is not None:
-                        rw_lbl = "可读写 (RW·NVM)" if entry.nvm else "可读写 (RW·RAM)"
+                        rw_lbl = "可读写 (RW·NVM)" if (entry.nvm and has_nvm_cap) else "可读写 (RW·RAM)"
                     else:
                         rw_lbl = "可读写 (RW)"
                     self._set_perm_cell(row_i, rw_lbl, t.ok_fg, t.ok_bg)
@@ -714,6 +759,11 @@ class OdParamsWidget(QWidget):
         connected = bool(link_mask & LINK_CMD)
         self._cmd_connected = connected
         if not connected:
+            self._refresh_req_id += 1
+            self._refreshing = False
+            self._nvm_saving = False
+            self._cap_has_nvm = None
+            self._cap_has_reset = None
             t = current_theme()
             self._last_state = None
             self._last_quiescent = None
@@ -723,11 +773,11 @@ class OdParamsWidget(QWidget):
             self._identity = None
             muted_kv = f"font-family:Menlo,monospace; font-size:11.5px; color:{t.text_muted};"
             self.lbl_state.setText("主状态: —")
-            self.lbl_state.setStyleSheet(muted_kv)
+            set_style_cached(self.lbl_state, (t.mode, "muted"), muted_kv)
             self.lbl_quiesc.setText("写参门禁: —")
-            self.lbl_quiesc.setStyleSheet(muted_kv)
+            set_style_cached(self.lbl_quiesc, (t.mode, "muted"), muted_kv)
             self.lbl_fault.setText("故障锁存: —")
-            self.lbl_fault.setStyleSheet(muted_kv)
+            set_style_cached(self.lbl_fault, (t.mode, "muted"), muted_kv)
             self.lbl_run_cfg.setText("配置 / NVM: —")
         self._update_row_permissions()
 
@@ -809,18 +859,31 @@ class OdParamsWidget(QWidget):
         st_name = tp.MAIN_STATE_NAMES.get(state, str(state))
         st_col = t.ok_fg if state in (3, 4) else (t.err_fg if state == 7 else t.warn_fg)
         self.lbl_state.setText(f"主状态: {st_name}")
-        self.lbl_state.setStyleSheet(f"font-family:Menlo,monospace; font-size:11.5px; font-weight:600; color:{st_col};")
+        set_style_cached(
+            self.lbl_state,
+            (t.mode, st_col),
+            f"font-family:Menlo,monospace; font-size:11.5px; font-weight:600; color:{st_col};",
+        )
 
         editable = state in _PARAM_EDITABLE_STATES
         if quiescent is not None:
-            q_col = t.ok_fg if (quiescent == 1 and editable) else t.warn_fg
-            q_txt = "1 (允许写停机参数)" if (quiescent == 1 and editable) else "0 (运行中，停机参数锁定)"
+            q_ok = (quiescent == 1 and editable)
+            q_col = t.ok_fg if q_ok else t.warn_fg
+            q_txt = "1 (允许写停机参数)" if q_ok else "0 (运行中，停机参数锁定)"
             self.lbl_quiesc.setText(f"写参门禁: {q_txt}")
-            self.lbl_quiesc.setStyleSheet(f"font-family:Menlo,monospace; font-size:11.5px; color:{q_col};")
+            set_style_cached(
+                self.lbl_quiesc,
+                (t.mode, q_col),
+                f"font-family:Menlo,monospace; font-size:11.5px; color:{q_col};",
+            )
 
         f_col = t.err_fg if fault != 0 else t.text_muted
         self.lbl_fault.setText(f"故障锁存: {'无 (0x0)' if fault == 0 else f'0x{fault:X}'}")
-        self.lbl_fault.setStyleSheet(f"font-family:Menlo,monospace; font-size:11.5px; color:{f_col};")
+        set_style_cached(
+            self.lbl_fault,
+            (t.mode, f_col),
+            f"font-family:Menlo,monospace; font-size:11.5px; color:{f_col};",
+        )
 
         if nvm_state is not None or od_epoch is not None:
             self._refresh_nvm_badge(od_epoch=od_epoch, nvm_state=nvm_state)
@@ -831,14 +894,26 @@ class OdParamsWidget(QWidget):
     def _refresh_nvm_badge(self, *, od_epoch: int | None = None, nvm_state: int | None = None) -> None:
         t = current_theme()
         ep_s = f"Ep:{od_epoch}" if od_epoch else ""
+        if not self._has_nvm_cap():
+            self.lbl_run_cfg.setText(" · ".join(x for x in (ep_s, "纯RAM") if x) or "纯RAM")
+            self.lbl_run_cfg.setToolTip(
+                "当前固件为纯 RAM 调参模式（未启用片上 Flash NVM，掉电恢复默认；可使用「导出快照 / 对比快照」在本地保存与一键恢复参数）"
+            )
+            return
+        self.lbl_run_cfg.setToolTip("当前对象字典修订纪元 (OD_EPOCH) 与片上 Flash NVM 持久化状态")
         if nvm_state is not None:
             st, dirty, res = mt.decode_nvm_state(nvm_state)
-            if dirty:
-                self.btn_nvm_save.setText("存盘 NVM ●")
-                self.btn_nvm_save.setStyleSheet(f"QPushButton {{ color:{t.warn_fg}; font-weight:700; padding:4px 8px; }}")
-            else:
-                self.btn_nvm_save.setText("存盘 NVM")
-                self.btn_nvm_save.setStyleSheet("")
+            if not self._nvm_saving:
+                if dirty:
+                    self.btn_nvm_save.setText("存盘 NVM ●")
+                    set_style_cached(
+                        self.btn_nvm_save,
+                        (t.mode, "dirty"),
+                        f"QPushButton {{ color:{t.warn_fg}; font-weight:700; padding:4px 8px; }}",
+                    )
+                else:
+                    self.btn_nvm_save.setText("存盘 NVM")
+                    set_style_cached(self.btn_nvm_save, (t.mode, "clean"), "")
             st_s = mt.NVM_STATE_NAMES.get(st, str(st))
             nvm_s = f"NVM:{st_s}{'(未落盘)' if dirty else ''}"
             if res != 0:
@@ -849,7 +924,33 @@ class OdParamsWidget(QWidget):
         if not self._modbus.is_connected():
             QMessageBox.warning(self, "CMD (Modbus) 未连接", "请先连接顶部 CMD 串口。")
             return
-        ok, exc, msg = self._modbus.nvm_save(timeout_s=2.5)
+        if self._nvm_saving:
+            return
+        self._nvm_saving = True
+        self.btn_nvm_save.setText("存盘中...")
+        self._update_row_permissions()
+        self.sig_status.emit("⏳ 正在执行片上 Flash NVM 持久化存盘...")
+
+        def _worker() -> None:
+            try:
+                ok, exc, msg = self._modbus.nvm_save(timeout_s=2.5)
+            except Exception as err:
+                ok, exc, msg = False, None, str(err)
+            try:
+                self._sig_nvm_done.emit(ok, exc, msg)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="wb-od-nvm", daemon=True).start()
+
+    def _on_nvm_done(self, ok: bool, exc: Any, msg: str) -> None:
+        self._nvm_saving = False
+        if self._last_nvm_word is not None:
+            self._refresh_nvm_badge(od_epoch=self._last_epoch, nvm_state=self._last_nvm_word)
+        else:
+            self.btn_nvm_save.setText("存盘 NVM")
+            set_style_cached(self.btn_nvm_save, (current_theme().mode, "clean"), "")
+        self._update_row_permissions()
         self.sig_sys_action.emit("save", ok, msg)
         if ok:
             self.sig_status.emit(f"✓ {msg}")
@@ -1004,11 +1105,77 @@ class OdParamsWidget(QWidget):
         return val
 
     def refresh_all_params(self, *, silent: bool = False) -> None:
+        """异步批量读取系统档案与当前已载入的全部业务对象字典参数（绝不阻塞主线程）。"""
         if not self._modbus.is_connected():
             if not silent:
                 QMessageBox.warning(self, "CMD (Modbus) 未连接", "请先连接顶部 CMD 串口。")
             return
-        self.refresh_system_profile(silent=silent)
+
+        self._refresh_req_id += 1
+        req_id = self._refresh_req_id
+        self._refreshing = True
+        self._update_row_permissions()
+
+        addrs_to_read: list[int] = []
+        for meta in self._param_metas:
+            entry = self._entries.get(meta.addr)
+            if entry is not None and (not entry.active or not entry.readable):
+                continue
+            addrs_to_read.append(meta.addr)
+
+        def _worker() -> None:
+            try:
+                ok_z4, ident, msg_z4 = self._modbus.read_zone4()
+                ok_z0, sample, msg_z0 = self._modbus.read_zone0()
+                if not ok_z0 or sample is None:
+                    batch_res: dict[int, tuple[bool, int | None, int | None, str]] = {}
+                    err_msg = msg_z0 or msg_z4 or "读取系统档案失败"
+                else:
+                    batch_res = self._modbus.read_u32_batch(addrs_to_read) if addrs_to_read else {}
+                    err_msg = ""
+            except Exception as err:
+                ok_z4, ident, ok_z0, sample, batch_res, err_msg = False, None, False, None, {}, str(err)
+            try:
+                self._sig_refresh_done.emit(req_id, silent, ok_z4, ident, ok_z0, sample, batch_res, err_msg)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="wb-od-refresh", daemon=True).start()
+
+    def _on_refresh_done(
+        self,
+        req_id: int,
+        silent: bool,
+        ok_z4: bool,
+        ident: Any,
+        ok_z0: bool,
+        sample: Any,
+        batch_res: dict[int, tuple[bool, int | None, int | None, str]],
+        err_msg: str,
+    ) -> None:
+        if req_id != self._refresh_req_id:
+            return
+        self._refreshing = False
+
+        if not ok_z0 or sample is None:
+            self._update_row_permissions()
+            if not silent:
+                QMessageBox.warning(self, "读取系统档案失败", err_msg)
+            return
+
+        self._cmd_connected = True
+        if ok_z4 and ident is not None:
+            self.apply_identity(ident)
+        self.update_live_gate(
+            state=sample.state,
+            quiescent=sample.quiescent,
+            fault=sample.fault,
+            sensor_type=ident.sensor_type if (ok_z4 and ident is not None) else self._sensor_type,
+            od_epoch=sample.od_epoch,
+            nvm_state=sample.nvm_state,
+        )
+        if sample.od_epoch > 0:
+            self._last_epoch = sample.od_epoch
 
         t = current_theme()
         if not self._param_metas:
@@ -1034,7 +1201,7 @@ class OdParamsWidget(QWidget):
                     ed.setText("(WO)")
                     self._set_row_visual(row_i, "只写", t.text_muted, _edit_style("clean", t))
                     continue
-                ok, u32, exc, _ = self._modbus.read_u32(meta.addr)
+                ok, u32, exc, _ = batch_res.get(meta.addr, (False, None, None, "未读取"))
                 if ok and u32 is not None:
                     txt = self._format_edit_val(meta, u32)
                     self._orig_texts[row_i] = txt
@@ -1173,8 +1340,6 @@ class OdParamsWidget(QWidget):
         self._dirty_rows.discard(row)
         t = current_theme()
         self._set_row_visual(row, "✓ 已写入", t.ok_fg, _edit_style("ok", t))
-        if self._last_epoch is not None and self._last_epoch > 0:
-            self._last_epoch += 1
         ed.clearFocus()
         self.sig_param_written.emit(meta.addr, final_u32)
         return True, f"✓ {meta.name} = {final_txt}"

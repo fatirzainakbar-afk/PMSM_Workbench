@@ -266,6 +266,31 @@ def _resolve_windows_native_proxy(url: str) -> str | None:
         kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
         kernel32.GlobalFree.restype = ctypes.c_void_p
 
+        winhttp.WinHttpGetIEProxyConfigForCurrentUser.argtypes = [
+            ctypes.POINTER(_WinHttpCurrentUserIEProxyConfig),
+        ]
+        winhttp.WinHttpGetIEProxyConfigForCurrentUser.restype = wintypes.BOOL
+
+        winhttp.WinHttpOpen.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+        ]
+        winhttp.WinHttpOpen.restype = ctypes.c_void_p
+
+        winhttp.WinHttpGetProxyForUrl.argtypes = [
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_WinHttpAutoProxyOptions),
+            ctypes.POINTER(_WinHttpProxyInfo),
+        ]
+        winhttp.WinHttpGetProxyForUrl.restype = wintypes.BOOL
+
+        winhttp.WinHttpCloseHandle.argtypes = [ctypes.c_void_p]
+        winhttp.WinHttpCloseHandle.restype = wintypes.BOOL
+
         ie_cfg = _WinHttpCurrentUserIEProxyConfig()
         if not winhttp.WinHttpGetIEProxyConfigForCurrentUser(ctypes.byref(ie_cfg)):
             return None

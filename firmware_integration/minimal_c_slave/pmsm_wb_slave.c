@@ -267,6 +267,16 @@ static uint8_t _WriteReg32(PMSM_WB_Slave_t *pSlave, uint16_t addr, uint32_t val)
                 {
                     return PMSM_WB_EXC_ILLEGAL_VAL;
                 }
+                if (pSlave->Sys.ChanCaps != 0U)
+                {
+                    uint32_t need_bit = (val == PMSM_WB_SYSCMD_NVM_SAVE)
+                                            ? PMSM_WB_CHAN_SYS_NVM
+                                            : PMSM_WB_CHAN_SYS_RESET;
+                    if ((pSlave->Sys.ChanCaps & need_bit) == 0U)
+                    {
+                        return PMSM_WB_EXC_ILLEGAL_ADDR;
+                    }
+                }
                 if (!_IsMotorStopped(pSlave))
                 {
                     return PMSM_WB_EXC_BUSY_OR_STATE;

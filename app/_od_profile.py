@@ -17,9 +17,16 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+_APP_DIR = str(Path(__file__).resolve().parent)
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+import _modbus_core as _mc  # noqa: E402
 
 # ============================================================
 # SDK 固定核心保留区间与契约常量（任何外部 JSON 均不得越界占用）
@@ -55,21 +62,9 @@ VALID_DTYPES: frozenset[str] = frozenset({
 
 VALID_ACCESS: frozenset[str] = frozenset({"RO", "RW", "WO"})
 
-SENSOR_ID_TO_NAME: dict[int, str] = {
-    0: "NONE",
-    1: "HALL",
-    2: "ABS_RAW",
-    3: "SENSORLESS",
-    4: "ABZ",
-}
-
-REG_ID_TO_NAME: dict[int, str] = {
-    0: "NONE",
-    1: "PI",
-    2: "IP",
-    3: "PD",
-    4: "LSEF",
-}
+# 单一协议真源：复用 _modbus_core 的传感器与调节器名称映射，消除漂移
+SENSOR_ID_TO_NAME: dict[int, str] = _mc.SENSOR_TYPE_NAMES
+REG_ID_TO_NAME: dict[int, str] = _mc.REG_TYPE_NAMES
 
 _IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,31}$")
 _BOARD_TAG_RE = re.compile(r"^[\x21-\x7E]{4}$")

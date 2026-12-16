@@ -34,7 +34,7 @@ import _telem_proto as tp  # noqa: E402
 # ============================================================
 # 协议常量与 SDK V3 位定义 (mtr_core_types.h / app_dict.h)
 # ============================================================
-JUSTFLOAT_TAIL = b"\x00\x00\x80\x7f"
+JUSTFLOAT_TAIL = tp.JUSTFLOAT_TAIL
 DEBUG_RAW_BUF_MAX = 4096
 SERIAL_REOPEN_SETTLE_S = 0.15
 
@@ -552,6 +552,14 @@ class ModbusDriver:
         self.had_io_error = False
         self.disconnect_count = 0
         self._last_tx_end = 0.0
+        self._lock: threading.RLock = threading.RLock()
+
+    def attach_lock(self, lock: threading.RLock) -> None:
+        """绑定外部可重入总线锁（供 ModbusService 与 BenchRunner 共享同一串口临界区，消除并发交错发帧）。"""
+        self._lock = lock
+
+    def lock(self) -> threading.RLock:
+        return self._lock
 
     def _mark_io_error(self) -> None:
         if not self.had_io_error:
@@ -567,48 +575,52 @@ class ModbusDriver:
     def connect(self, *, settle_s: float = 0.0) -> bool:
         from pymodbus.client import ModbusSerialClient
 
-        self.client = ModbusSerialClient(
-            port=self.port,
-            baudrate=self.baudrate,
-            parity="N",
-            stopbits=1,
-            bytesize=8,
-            timeout=self.timeout_s,
-        )
-        ok = bool(self.client.connect())
-        if ok:
-            if settle_s > 0.0:
-                time.sleep(settle_s)
-            sock = getattr(self.client, "socket", None)
-            if sock is not None:
-                try:
-                    sock.reset_input_buffer()
-                except Exception:
-                    pass
-            self.had_io_error = False
-        return ok
+        with self._lock:
+            self.client = ModbusSerialClient(
+                port=self.port,
+                baudrate=self.baudrate,
+                parity="N",
+                stopbits=1,
+                bytesize=8,
+                timeout=self.timeout_s,
+            )
+            ok = bool(self.client.connect())
+            if ok:
+                if settle_s > 0.0:
+                    time.sleep(settle_s)
+                sock = getattr(self.client, "socket", None)
+                if sock is not None:
+                    try:
+                        sock.reset_input_buffer()
+                    except Exception:
+                        pass
+                self.had_io_error = False
+            return ok
 
     def close(self) -> None:
-        if self.client is not None:
-            try:
-                self.client.close()
-            except Exception:
-                pass
-            self.client = None
+        with self._lock:
+            if self.client is not None:
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
+                self.client = None
 
     def reconnect(self, timeout_s: float = 5.0, settle_s: float = SERIAL_REOPEN_SETTLE_S) -> bool:
-        self.close()
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if self.connect(settle_s=settle_s):
-                return True
-            time.sleep(0.2)
-        return False
+        with self._lock:
+            self.close()
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if self.connect(settle_s=settle_s):
+                    return True
+                time.sleep(0.2)
+            return False
 
     def ensure_connected(self, timeout_s: float = 3.0) -> bool:
-        if self.client is not None and not self.had_io_error:
-            return True
-        return self.reconnect(timeout_s=timeout_s)
+        with self._lock:
+            if self.client is not None and not self.had_io_error:
+                return True
+            return self.reconnect(timeout_s=timeout_s)
 
     def _parse_err(self, resp: Any) -> tuple[int | None, str]:
         if mt.is_modbus_exception(resp):
@@ -621,22 +633,25 @@ class ModbusDriver:
         return None, msg
 
     def read_regs(self, addr: int, count: int) -> tuple[bool, list[int] | None, int | None, str]:
-        self._wait_inter_frame()
-        try:
-            rr = self.client.read_holding_registers(address=addr, count=count, device_id=self.slave_id)
-        except Exception as exc:
-            self._mark_io_error()
-            return False, None, None, str(exc)
-        finally:
-            self._last_tx_end = time.monotonic()
-        if rr.isError():
-            exc_code, msg = self._parse_err(rr)
-            return False, None, exc_code, msg
-        self.had_io_error = False
-        regs = list(getattr(rr, "registers", []))
-        if len(regs) != count:
-            return False, None, None, f"返回字数不符: 期望 {count}, 实际 {len(regs)}"
-        return True, regs, None, ""
+        with self._lock:
+            if self.client is None:
+                return False, None, None, "未连接"
+            self._wait_inter_frame()
+            try:
+                rr = self.client.read_holding_registers(address=addr, count=count, device_id=self.slave_id)
+            except Exception as exc:
+                self._mark_io_error()
+                return False, None, None, str(exc)
+            finally:
+                self._last_tx_end = time.monotonic()
+            if rr.isError():
+                exc_code, msg = self._parse_err(rr)
+                return False, None, exc_code, msg
+            self.had_io_error = False
+            regs = list(getattr(rr, "registers", []))
+            if len(regs) != count:
+                return False, None, None, f"返回字数不符: 期望 {count}, 实际 {len(regs)}"
+            return True, regs, None, ""
 
     def read_u32(self, addr: int) -> tuple[bool, int | None, int | None, str]:
         ok, regs, exc_code, msg = self.read_regs(addr, 2)
@@ -644,35 +659,88 @@ class ModbusDriver:
             return False, None, exc_code, msg
         return True, mt.regs_to_u32(regs[0], regs[1]), None, ""
 
+    def read_u32_batch(
+        self,
+        addrs: list[int],
+        *,
+        max_regs_per_req: int = 120,
+    ) -> dict[int, tuple[bool, int | None, int | None, str]]:
+        """合并连续偶地址 32-bit 寄存器执行批量 FC03 读取；若单段含未激活/异常地址则自动降级逐项回读。"""
+        out: dict[int, tuple[bool, int | None, int | None, str]] = {}
+        uniq = sorted({int(a) for a in addrs})
+        if not uniq:
+            return out
+
+        max_words = max(2, min(int(max_regs_per_req), 124) & ~1)
+        chunks: list[list[int]] = []
+        for a in uniq:
+            if (
+                chunks
+                and (a & 1) == 0
+                and (chunks[-1][-1] & 1) == 0
+                and a == chunks[-1][-1] + 2
+                and (len(chunks[-1]) + 1) * 2 <= max_words
+            ):
+                chunks[-1].append(a)
+            else:
+                chunks.append([a])
+
+        with self._lock:
+            for ch in chunks:
+                if len(ch) == 1:
+                    out[ch[0]] = self.read_u32(ch[0])
+                    continue
+                ok, regs, exc, msg = self.read_regs(ch[0], len(ch) * 2)
+                if ok and regs is not None and len(regs) == len(ch) * 2:
+                    for idx, a in enumerate(ch):
+                        out[a] = (True, mt.regs_to_u32(regs[2 * idx], regs[2 * idx + 1]), None, "")
+                elif self.had_io_error:
+                    for a in ch:
+                        out[a] = (False, None, exc, msg)
+                    break
+                else:
+                    # 段内若混有条件未激活寄存器（如返回 0x02），回退逐项读取确保其余对象正常刷新
+                    for a in ch:
+                        out[a] = self.read_u32(a)
+                        if self.had_io_error:
+                            break
+        return out
+
     def write_u16(self, addr: int, val16: int) -> tuple[bool, int | None, str]:
-        self._wait_inter_frame()
-        try:
-            wr = self.client.write_register(address=addr, value=val16 & 0xFFFF, device_id=self.slave_id)
-        except Exception as exc:
-            self._mark_io_error()
-            return False, None, str(exc)
-        finally:
-            self._last_tx_end = time.monotonic()
-        if wr.isError():
-            exc_code, msg = self._parse_err(wr)
-            return False, exc_code, msg
-        self.had_io_error = False
-        return True, None, ""
+        with self._lock:
+            if self.client is None:
+                return False, None, "未连接"
+            self._wait_inter_frame()
+            try:
+                wr = self.client.write_register(address=addr, value=val16 & 0xFFFF, device_id=self.slave_id)
+            except Exception as exc:
+                self._mark_io_error()
+                return False, None, str(exc)
+            finally:
+                self._last_tx_end = time.monotonic()
+            if wr.isError():
+                exc_code, msg = self._parse_err(wr)
+                return False, exc_code, msg
+            self.had_io_error = False
+            return True, None, ""
 
     def write_multi(self, addr: int, regs: list[int]) -> tuple[bool, int | None, str]:
-        self._wait_inter_frame()
-        try:
-            wr = self.client.write_registers(address=addr, values=[r & 0xFFFF for r in regs], device_id=self.slave_id)
-        except Exception as exc:
-            self._mark_io_error()
-            return False, None, str(exc)
-        finally:
-            self._last_tx_end = time.monotonic()
-        if wr.isError():
-            exc_code, msg = self._parse_err(wr)
-            return False, exc_code, msg
-        self.had_io_error = False
-        return True, None, ""
+        with self._lock:
+            if self.client is None:
+                return False, None, "未连接"
+            self._wait_inter_frame()
+            try:
+                wr = self.client.write_registers(address=addr, values=[r & 0xFFFF for r in regs], device_id=self.slave_id)
+            except Exception as exc:
+                self._mark_io_error()
+                return False, None, str(exc)
+            finally:
+                self._last_tx_end = time.monotonic()
+            if wr.isError():
+                exc_code, msg = self._parse_err(wr)
+                return False, exc_code, msg
+            self.had_io_error = False
+            return True, None, ""
 
     def write_u32(self, addr: int, val32: int) -> tuple[bool, int | None, str]:
         lo, hi = mt.s32_to_regs(val32)
@@ -683,49 +751,60 @@ class ModbusDriver:
         iq_lo, iq_hi = mt.s32_to_regs(mt.float_to_q16(iq_pu))
         ud_lo, ud_hi = mt.s32_to_regs(mt.float_to_q16(ud_pu))
         uq_lo, uq_hi = mt.s32_to_regs(mt.float_to_q16(uq_pu))
-        ok1, _, msg1 = self.write_multi(mt.REG_ID_SHADOW, [id_lo, id_hi, iq_lo, iq_hi])
-        if not ok1:
-            return False, f"写 Id/Iq 影子失败: {msg1}"
-        ok2, _, msg2 = self.write_multi(mt.REG_UD_SHADOW, [ud_lo, ud_hi, uq_lo, uq_hi, 1, 0])
-        if not ok2:
-            return False, f"写 Ud/Uq 与 SyncToken 失败: {msg2}"
-        return True, ""
+        with self._lock:
+            ok1, _, msg1 = self.write_multi(mt.REG_ID_SHADOW, [id_lo, id_hi, iq_lo, iq_hi])
+            if not ok1:
+                return False, f"写 Id/Iq 影子失败: {msg1}"
+            ok2, _, msg2 = self.write_multi(mt.REG_UD_SHADOW, [ud_lo, ud_hi, uq_lo, uq_hi, 1, 0])
+            if not ok2:
+                return False, f"写 Ud/Uq 与 SyncToken 失败: {msg2}"
+            return True, ""
 
-    def read_zone0(self) -> tuple[bool, Zone0Sample | None, str]:
-        """批量读取全平台通用域 0 核心遥测 (0x0000..0x0018, 固定 count=26 = 13 × U32) + 0xFE1E (OD_EPOCH/NVM_STATE)。"""
-        ok, regs, _, msg = self.read_regs(mt.REG_FAULT_CODE, 26)
-        if not ok or regs is None:
-            return False, None, msg
+    def read_zone0(self, *, read_nvm_state: bool = True) -> tuple[bool, Zone0Sample | None, str]:
+        """批量读取全平台通用域 0 核心遥测 (0x0000..0x0018, 固定 count=26 = 13 × U32) + 0xFE1E (按需含 NVM_STATE)。"""
+        with self._lock:
+            ok, regs, _, msg = self.read_regs(mt.REG_FAULT_CODE, 26)
+            if not ok or regs is None:
+                return False, None, msg
 
-        def u32(idx: int) -> int:
-            return mt.regs_to_u32(regs[2 * idx], regs[2 * idx + 1])
+            def u32(idx: int) -> int:
+                return mt.regs_to_u32(regs[2 * idx], regs[2 * idx + 1])
 
-        od_epoch = 0
-        nvm_state = 0
-        ok_m, m_regs, _, _ = self.read_regs(mt.REG_SYS_OD_EPOCH, 4)
-        if ok_m and m_regs is not None and len(m_regs) == 4:
-            od_epoch = mt.regs_to_u32(m_regs[0], m_regs[1])
-            nvm_state = mt.regs_to_u32(m_regs[2], m_regs[3])
+            od_epoch = 0
+            nvm_state = 0
+            if read_nvm_state:
+                ok_m, m_regs, _, _ = self.read_regs(mt.REG_SYS_OD_EPOCH, 4)
+                if ok_m and m_regs is not None and len(m_regs) == 4:
+                    od_epoch = mt.regs_to_u32(m_regs[0], m_regs[1])
+                    nvm_state = mt.regs_to_u32(m_regs[2], m_regs[3])
+                else:
+                    ok_e, e_regs, _, _ = self.read_regs(mt.REG_SYS_OD_EPOCH, 2)
+                    if ok_e and e_regs is not None and len(e_regs) == 2:
+                        od_epoch = mt.regs_to_u32(e_regs[0], e_regs[1])
+            else:
+                ok_e, e_regs, _, _ = self.read_regs(mt.REG_SYS_OD_EPOCH, 2)
+                if ok_e and e_regs is not None and len(e_regs) == 2:
+                    od_epoch = mt.regs_to_u32(e_regs[0], e_regs[1])
 
-        sample = Zone0Sample(
-            ts=time.monotonic(),
-            fault=u32(0),
-            state=u32(1),
-            spd_pu=mt.u32_to_s32(u32(2)) / 65536.0,
-            iq_pu=mt.u32_to_s32(u32(3)) / 65536.0,
-            id_pu=mt.u32_to_s32(u32(4)) / 65536.0,
-            vbus_pu=mt.u32_to_s32(u32(5)) / 65536.0,
-            elec_ticks=u32(6),
-            mech_ticks=u32(7),
-            quiescent=u32(8),
-            caps=u32(9),
-            status_flags=u32(10),
-            temp_c=mt.u32_to_s32(u32(11)) / 10.0,
-            pos_fbk=mt.u32_to_s32(u32(12)),
-            od_epoch=od_epoch,
-            nvm_state=nvm_state,
-        )
-        return True, sample, ""
+            sample = Zone0Sample(
+                ts=time.monotonic(),
+                fault=u32(0),
+                state=u32(1),
+                spd_pu=mt.u32_to_s32(u32(2)) / 65536.0,
+                iq_pu=mt.u32_to_s32(u32(3)) / 65536.0,
+                id_pu=mt.u32_to_s32(u32(4)) / 65536.0,
+                vbus_pu=mt.u32_to_s32(u32(5)) / 65536.0,
+                elec_ticks=u32(6),
+                mech_ticks=u32(7),
+                quiescent=u32(8),
+                caps=u32(9),
+                status_flags=u32(10),
+                temp_c=mt.u32_to_s32(u32(11)) / 10.0,
+                pos_fbk=mt.u32_to_s32(u32(12)),
+                od_epoch=od_epoch,
+                nvm_state=nvm_state,
+            )
+            return True, sample, ""
 
     def read_sys_identity(self) -> tuple[bool, SysIdentity | None, str]:
         """单帧读取 SDK 统一高地址系统自描述区 (0xFE00..0xFE24，共 38 寄存器 = 19 × U32)。"""

@@ -521,6 +521,11 @@ QComboBox QAbstractItemView {{
 QComboBox QAbstractItemView::item:disabled {{
     color: {t.disabled_fg};
 }}
+QCheckBox {{
+    border: none;
+    spacing: 6px;
+    padding: 2px 10px 2px 2px;
+}}
 QCheckBox:disabled {{
     color: {t.disabled_fg};
 }}

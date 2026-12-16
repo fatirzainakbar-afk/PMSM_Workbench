@@ -14,14 +14,13 @@ PMSM Workbench — 独立通用串口助手与通用波形示波器 (零握手)
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 import threading
-import time
 from typing import Any, Callable
 
 import numpy as np
-import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
@@ -97,6 +96,7 @@ class GenericSerialWidget(QWidget):
     """独立通用串口助手（零握手 ASCII/HEX 终端 + 通用 JustFloat/CSV 示波器）。"""
 
     sig_rx_chunk = Signal(bytes)
+    sig_rx_bytes_only = Signal(int)
     sig_unplugged = Signal(str)
     sig_status = Signal(str)
     sig_conn_changed = Signal()
@@ -117,35 +117,38 @@ class GenericSerialWidget(QWidget):
         self._rx_bytes = 0
         self._tx_bytes = 0
         self._ascii_buf = bytearray()
-        self._all_lines: list[tuple[str, str]] = []  # ("RX"|"TX"|"SYS", text)
+        self._all_lines: deque[tuple[str, str]] = deque(maxlen=5000)  # ("RX"|"TX"|"SYS", text)
         self._view_mode = "term"  # "term" | "scope" | "split"
 
-        # 通用波形引擎（不直接打开串口，由本页串口读线程分发喂入）
-        self._engine = LiveTelemetryEngine(ring_capacity=100_000)
-        self._engine.configure_stream(protocol="justfloat", schema_id=0, jf_channels=4, clear_ring=True)
+        # 通用波形引擎与画布采用按需惰性创建（默认纯终端模式零内存、零 PlotWidget 分配）
+        self._engine: LiveTelemetryEngine | None = None
+        self._scope_built = False
+        self.scope_pane: QWidget | None = None
+        self.plot_main: Any = None
         self._scope_paused = False
         self._col_names: list[str] = []
         self._checks: dict[str, QCheckBox] = {}
         self._swatches: dict[str, QFrame] = {}
         self._val_labels: dict[str, QLabel] = {}
-        self._curves: dict[str, pg.PlotDataItem] = {}
+        self._curves: dict[str, Any] = {}
         self._last_t = np.empty(0, dtype=np.float64)
         self._last_y: dict[str, np.ndarray] = {}
 
         self.sig_rx_chunk.connect(self._on_rx_chunk)
+        self.sig_rx_bytes_only.connect(self._on_rx_bytes_only)
         self.sig_unplugged.connect(self._on_unplugged)
-
-        self._build_ui()
-        self.apply_theme(current_theme())
-        self._set_view_mode("term")
 
         self._tx_timer = QTimer(self)
         self._tx_timer.timeout.connect(self._on_send_clicked)
 
         self._scope_timer = QTimer(self)
+        self._scope_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._scope_timer.setInterval(40)
         self._scope_timer.timeout.connect(self._on_scope_tick)
-        self._scope_timer.start()
+
+        self._build_ui()
+        self.apply_theme(current_theme())
+        self._set_view_mode("term")
 
     # =========================================================================
     # 对外状态与串口列表联动
@@ -217,7 +220,7 @@ class GenericSerialWidget(QWidget):
             self.cb_framing.addItem(k, k)
         top.addWidget(self.cb_framing)
 
-        self.btn_conn = QPushButton("连接 (零握手)")
+        self.btn_conn = QPushButton("连接")
         self.btn_conn.setCheckable(True)
         self.btn_conn.clicked.connect(self._on_toggle_conn)
         top.addWidget(self.btn_conn)
@@ -245,16 +248,27 @@ class GenericSerialWidget(QWidget):
         top.addWidget(btn_rst_cnt)
         root.addLayout(top)
 
-        # --- 主垂直分割：上通用波形 / 下终端收发 ---
+        # --- 主垂直分割：上通用波形（惰性创建） / 下终端收发 ---
         self.main_split = QSplitter(Qt.Orientation.Vertical)
-        self.scope_pane = self._build_scope_pane()
         self.term_pane = self._build_term_pane()
-        self.main_split.addWidget(self.scope_pane)
         self.main_split.addWidget(self.term_pane)
-        self.main_split.setSizes([380, 340])
         root.addWidget(self.main_split, 1)
 
+    def _ensure_scope_initialized(self) -> None:
+        if self._scope_built:
+            return
+        self._engine = LiveTelemetryEngine(ring_capacity=100_000)
+        self._engine.configure_stream(protocol="justfloat", schema_id=0, jf_channels=4, clear_ring=True)
+        self.scope_pane = self._build_scope_pane()
+        self.main_split.insertWidget(0, self.scope_pane)
+        self.main_split.setSizes([380, 340])
+        self._scope_built = True
+        self._apply_scope_theme(current_theme())
+        self._rebuild_scope_channels()
+
     def _build_scope_pane(self) -> QWidget:
+        import pyqtgraph as pg
+
         pane = QWidget()
         lay = QVBoxLayout(pane)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -323,6 +337,7 @@ class GenericSerialWidget(QWidget):
         self.plot_main.setClipToView(True)
         self.plot_main.setLabel("bottom", "Time", units="s")
         self.plot_main.setLabel("left", "Value")
+        self.plot_main.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
         hsplit.addWidget(self.plot_main)
         hsplit.setSizes([185, 1100])
         lay.addWidget(hsplit, 1)
@@ -402,8 +417,11 @@ class GenericSerialWidget(QWidget):
     # =========================================================================
     # 主题与视图切换
     # =========================================================================
-    def apply_theme(self, t: ThemeTokens) -> None:
-        self.lbl_stats.setStyleSheet(f"font-family:Menlo,monospace; font-size:11.5px; color:{t.text_muted};")
+    def _apply_scope_theme(self, t: ThemeTokens) -> None:
+        if not self._scope_built or self.plot_main is None:
+            return
+        import pyqtgraph as pg
+
         self.plot_main.setBackground(t.plot_bg)
         for ax_name in ("bottom", "left"):
             ax = self.plot_main.getPlotItem().getAxis(ax_name)
@@ -420,17 +438,44 @@ class GenericSerialWidget(QWidget):
                 self._val_labels[name].setStyleSheet(f"font-family:Menlo,monospace; font-size:11px; color:{t.text_primary};")
             if name in self._curves:
                 self._curves[name].setPen(pg.mkPen(color=color, width=1.4))
+
+    def apply_theme(self, t: ThemeTokens) -> None:
+        self.lbl_stats.setStyleSheet(f"font-family:Menlo,monospace; font-size:11.5px; color:{t.text_muted};")
+        self._apply_scope_theme(t)
         self._refilter_term()
+
+    def _sync_scope_timer(self) -> None:
+        want = (
+            self.isVisible()
+            and self._scope_built
+            and (self._view_mode in ("scope", "split"))
+            and (not self._scope_paused)
+        )
+        if want:
+            if not self._scope_timer.isActive():
+                self._scope_timer.start()
+        elif self._scope_timer.isActive():
+            self._scope_timer.stop()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_scope_timer()
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        self._sync_scope_timer()
 
     def _set_view_mode(self, mode: str) -> None:
         self._view_mode = mode
         self.btn_mode_term.setChecked(mode == "term")
         self.btn_mode_scope.setChecked(mode == "scope")
         self.btn_mode_split.setChecked(mode == "split")
-        self.scope_pane.setVisible(mode in ("scope", "split"))
-        self.term_pane.setVisible(mode in ("term", "split"))
         if mode in ("scope", "split"):
-            self._rebuild_scope_channels()
+            self._ensure_scope_initialized()
+        if self.scope_pane is not None:
+            self.scope_pane.setVisible(mode in ("scope", "split"))
+        self.term_pane.setVisible(mode in ("term", "split"))
+        self._sync_scope_timer()
 
     # =========================================================================
     # 零握手串口连接与后台读取
@@ -453,7 +498,7 @@ class GenericSerialWidget(QWidget):
             if not ok:
                 self.btn_conn.blockSignals(True)
                 self.btn_conn.setChecked(False)
-                self.btn_conn.setText("连接 (零握手)")
+                self.btn_conn.setText("连接")
                 self.btn_conn.blockSignals(False)
                 QMessageBox.warning(self, "通用串口打开失败", err)
                 return
@@ -522,7 +567,7 @@ class GenericSerialWidget(QWidget):
         self._close_serial_hw()
         self.btn_conn.blockSignals(True)
         self.btn_conn.setChecked(False)
-        self.btn_conn.setText("连接 (零握手)")
+        self.btn_conn.setText("连接")
         self.btn_conn.blockSignals(False)
         self.cb_port.setEnabled(True)
         self.cb_baud.setEnabled(True)
@@ -541,12 +586,21 @@ class GenericSerialWidget(QWidget):
                 break
             try:
                 waiting = int(getattr(ser, "in_waiting", 0) or 0)
-                chunk = ser.read(max(waiting, 64))
+                chunk = ser.read(max(waiting, 256))
             except Exception as exc:
                 err_msg = str(exc)
                 break
             if chunk:
-                self.sig_rx_chunk.emit(bytes(chunk))
+                data = bytes(chunk)
+                mode = self._view_mode
+                eng = self._engine
+                if mode in ("scope", "split") and eng is not None:
+                    # 在后台接收线程直接解码波形帧，绝不占用 Qt 主线程
+                    eng.feed_raw_bytes(data)
+                if mode in ("term", "split"):
+                    self.sig_rx_chunk.emit(data)
+                else:
+                    self.sig_rx_bytes_only.emit(len(data))
         if err_msg and not self._stop_evt.is_set():
             self.sig_unplugged.emit(err_msg)
 
@@ -558,16 +612,24 @@ class GenericSerialWidget(QWidget):
     # =========================================================================
     def feed_rx_bytes(self, chunk: bytes) -> None:
         """同步注入接收字节（供离线自动化回归测试直接验证 ASCII/HEX 与波形解析）。"""
+        if not chunk:
+            return
+        if self._view_mode in ("scope", "split"):
+            self._ensure_scope_initialized()
+            if self._engine is not None:
+                self._engine.feed_raw_bytes(chunk)
         self._on_rx_chunk(chunk)
+
+    def _on_rx_bytes_only(self, n_bytes: int) -> None:
+        if n_bytes > 0:
+            self._rx_bytes += n_bytes
+            self._update_counter_label()
 
     def _on_rx_chunk(self, chunk: bytes) -> None:
         if not chunk:
             return
         self._rx_bytes += len(chunk)
         self._update_counter_label()
-
-        if self._view_mode in ("scope", "split"):
-            self._engine.feed_raw_bytes(chunk)
 
         if self._view_mode not in ("term", "split") or self.chk_rx_pause.isChecked():
             return
@@ -593,8 +655,6 @@ class GenericSerialWidget(QWidget):
 
     def _append_term_line(self, kind: str, text: str) -> None:
         self._all_lines.append((kind, text))
-        if len(self._all_lines) > 5000:
-            self._all_lines = self._all_lines[-4000:]
         flt = self.ed_filter.text().strip().lower()
         if flt and flt not in text.lower():
             return
@@ -614,7 +674,7 @@ class GenericSerialWidget(QWidget):
         flt = self.ed_filter.text().strip().lower()
         t = current_theme()
         cur = self.txt_rx.textCursor()
-        for kind, text in self._all_lines[-1500:]:
+        for kind, text in list(self._all_lines)[-1500:]:
             if flt and flt not in text.lower():
                 continue
             fmt = QTextCharFormat()
@@ -679,6 +739,7 @@ class GenericSerialWidget(QWidget):
             QMessageBox.warning(self, "HEX 格式错误", f"请按十六进制字节输入（如 AA 55 01）：\n{exc}")
             return
 
+        write_err: Exception | None = None
         with self._ser_lock:
             ser = self._ser
             if ser is None:
@@ -687,8 +748,11 @@ class GenericSerialWidget(QWidget):
                 ser.write(payload)
                 ser.flush()
             except Exception as exc:
-                self._disconnect_serial(f"发送失败 ({exc})")
-                return
+                write_err = exc
+        if write_err is not None:
+            # 必须在释放 _ser_lock 后再断开，防止与 _close_serial_hw() 重入同一非递归锁导致永久死锁
+            self._disconnect_serial(f"发送失败 ({write_err})")
+            return
 
         self._tx_bytes += len(payload)
         self._update_counter_label()
@@ -700,12 +764,18 @@ class GenericSerialWidget(QWidget):
     # 通用示波器 (JustFloat / ASCII CSV)
     # =========================================================================
     def _on_scope_proto_changed(self) -> None:
+        if self._engine is None:
+            return
         proto = str(self.cb_proto.currentData() or "justfloat")
         n_ch = int(self.sp_ch_cnt.value())
         self._engine.configure_stream(protocol=proto, schema_id=0, jf_channels=n_ch, clear_ring=True)
         self._rebuild_scope_channels()
 
     def _rebuild_scope_channels(self) -> None:
+        if not self._scope_built or self._engine is None or self.plot_main is None:
+            return
+        import pyqtgraph as pg
+
         names, _ = self._engine.ring.columns()
         if names == self._col_names and self._curves:
             return
@@ -757,55 +827,73 @@ class GenericSerialWidget(QWidget):
     def _on_scope_pause(self, checked: bool) -> None:
         self._scope_paused = checked
         self.btn_scope_pause.setText("继续" if checked else "暂停")
+        self._sync_scope_timer()
 
     def _on_scope_clear(self) -> None:
-        self._engine.ring.clear()
+        if self._engine is not None:
+            self._engine.ring.clear()
         for c in self._curves.values():
             c.setData([], [])
         for vl in self._val_labels.values():
             vl.setText("—")
 
     def _on_autoy_toggled(self, checked: bool) -> None:
+        if self.plot_main is None:
+            return
+        import pyqtgraph as pg
+
         self.plot_main.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis, enable=checked)
 
     def _on_scope_tick(self) -> None:
+        if not self._scope_built or self._engine is None or self.plot_main is None:
+            return
         if self._view_mode not in ("scope", "split") or self._scope_paused:
             return
         names, _ = self._engine.ring.columns()
         if names != self._col_names:
             self._rebuild_scope_channels()
         win_s = float(self.cb_win.currentData() or 0.0)
-        t_arr, y_map = self._engine.ring.snapshot(window_s=win_s if win_s > 0.0 else None)
+        sel = [n for n, chk in self._checks.items() if chk.isChecked()]
+        t_arr, y_map = self._engine.ring.snapshot_decimated(
+            window_s=win_s if win_s > 0.0 else None,
+            selected=sel or None,
+            max_points=3000,
+        )
         if len(t_arr) == 0:
             return
         self._last_t = t_arr
         self._last_y = y_map
-        for name, curve in self._curves.items():
+        latest = self._engine.ring.latest_values()
+        for name, vl in self._val_labels.items():
+            if name in latest:
+                vl.setText(f"{latest[name]:+.4f}")
+        for name in sel:
+            curve = self._curves.get(name)
             arr = y_map.get(name)
-            if arr is None or len(arr) != len(t_arr):
-                continue
-            self._val_labels[name].setText(f"{float(arr[-1]):+.4f}")
-            if self._checks[name].isChecked():
+            if curve is not None and arr is not None and len(arr) == len(t_arr):
                 curve.setData(t_arr, arr)
         if win_s > 0.0:
             t_end = float(t_arr[-1])
             self.plot_main.setXRange(max(0.0, t_end - win_s), t_end, padding=0.0)
-        if self.chk_autoy.isChecked():
-            self.plot_main.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
 
     def _on_export_csv(self) -> None:
-        if len(self._last_t) == 0:
+        if self._engine is not None:
+            win_s = float(self.cb_win.currentData() or 0.0)
+            exp_t, exp_y = self._engine.ring.snapshot(window_s=win_s if win_s > 0.0 else None)
+        else:
+            exp_t, exp_y = self._last_t, self._last_y
+        if len(exp_t) == 0:
             QMessageBox.information(self, "无波形数据", "当前示波器缓冲区为空。")
             return
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         fn, _ = QFileDialog.getSaveFileName(self, "导出通用波形 CSV", f"generic_wave_{stamp}.csv", "CSV (*.csv)")
         if not fn:
             return
-        cols = [n for n in self._col_names if n in self._last_y]
+        cols = [n for n in self._col_names if n in exp_y]
         header = ",".join(["time_s", *cols])
-        mat = np.column_stack([self._last_t, *[self._last_y[c] for c in cols]])
+        mat = np.column_stack([exp_t, *[exp_y[c] for c in cols]])
         np.savetxt(fn, mat, delimiter=",", header=header, comments="", fmt="%.6f")
-        self.sig_status.emit(f"✓ 已导出通用波形 CSV ({len(self._last_t)} 点): {Path(fn).name}")
+        self.sig_status.emit(f"✓ 已导出通用波形 CSV ({len(exp_t)} 点): {Path(fn).name}")
 
     def shutdown(self) -> None:
         self._scope_timer.stop()

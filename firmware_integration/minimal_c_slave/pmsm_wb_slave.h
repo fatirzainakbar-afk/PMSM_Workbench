@@ -68,7 +68,8 @@ typedef enum
     PMSM_WB_STATE_READY  = 4U,
     PMSM_WB_STATE_RUN    = 5U,
     PMSM_WB_STATE_RAMPDN = 6U,
-    PMSM_WB_STATE_FAULT  = 7U
+    PMSM_WB_STATE_FAULT  = 7U,
+    PMSM_WB_STATE_ALIGN  = 8U
 } PMSM_WB_MainState_e;
 
 /* 控制模式枚举 (0x0104 CTRL_MODE) */

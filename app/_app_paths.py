@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 APP_NAME = "PMSM Workbench"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 APP_BUNDLE_ID = "com.pmsm.workbench"
 APP_AUTHOR = "fatirzainakbar-afk"
 APP_LICENSE = "Apache-2.0"
@@ -126,9 +126,9 @@ def _prefs_file() -> Path:
 def load_custom_experiments_dir() -> Path | None:
     """读取用户在「自动化实验」页手动选择的自定义工况脚本目录（持久化记忆）。"""
     p = _prefs_file()
-    if not p.is_file():
-        return None
     try:
+        if not p.is_file():
+            return None
         data = json.loads(p.read_text(encoding="utf-8"))
         raw = data.get("custom_experiments_dir") if isinstance(data, dict) else None
         if isinstance(raw, str) and raw.strip():
@@ -142,9 +142,9 @@ def load_custom_experiments_dir() -> Path | None:
 
 def _read_prefs_dict() -> dict[str, object]:
     p = _prefs_file()
-    if not p.is_file():
-        return {}
     try:
+        if not p.is_file():
+            return {}
         loaded = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             return loaded

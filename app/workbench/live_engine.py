@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-PMSM Workbench — 实时多协议高频遥测引擎与无锁风格环形缓冲
+PMSM Workbench — 实时多协议高频遥测引擎与惰性分配环形缓冲
 ==============================================================
-独立于 Qt GUI 的高速接收与解码底座：
+独立于 Qt GUI 的高速接收与解码底座 (L1 零 Qt 依赖)：
   - 支持 3 种遥测协议：
       1. bin32     : 32 B 定点二进制科研帧 (0x0106 = 16..18)，自动识别 schema_id，
-                     CRC16 校验、16 位 FOC 拍号 seq 解缠绕与精确丢帧统计
-      2. justfloat : VOFA+ JustFloat N 通道小端浮点流 (兼容 0x0106 = 1..6 与任意第三方板卡)
-      3. csv_ascii : 通用串口 ASCII 数值行波形 (逗号/空格/key=val 分隔，替代 VOFA+ FireWater)
-  - 预分配 NumPy 环形缓冲 (默认 200,000 点 = 20 kHz × 10 s × 最多 16 通道)，零运行期频繁分配。
-  - 同时支持“实时示波 + 后台无损录波”，UI 刷新绝不阻塞串口接收线程。
+                     NumPy 向量化 CRC16 快路径 + 失步逐字节回退、16 位 FOC 拍号 seq 解缠绕
+      2. justfloat : VOFA+ JustFloat N 通道小端浮点流 (兼容 0x0106 = 1..6 与任意第三方板卡)，
+                     向量化帧块解包 + 原始 <f4 bytearray 紧凑录波 (16× 内存压缩)
+      3. csv_ascii : 通用串口 ASCII 数值行波形 (逗号/空格/key=val 分隔)
+  - 惰性按实际通道数分配 float32 通道环形缓冲（时间戳保持 float64），冷启动 0 MB 预占。
+  - 提供两段零拷贝二分裁切 + 实时 min/max 峰值包络抽取 (`snapshot_decimated`)，兼顾 120 Hz 流畅与零丢毛刺。
 """
 
 # pyright: reportMissingParameterType=false, reportUnknownParameterType=false, reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false
@@ -37,6 +38,10 @@ import _telem_proto as tp  # noqa: E402
 _NUM_RE = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
 _RAW_BUF_MAX = 65536
 _INT32_FLOAT_BOUND = 2.15e9
+_JF_TAIL_U8 = np.frombuffer(tp.JUSTFLOAT_TAIL, dtype=np.uint8)
+_BIN_SCHEMA_IDS: frozenset[int] = frozenset(
+    sid for sid, sc in tp.TELEM_SCHEMAS.items() if sc.is_binary
+)
 
 
 @dataclass
@@ -57,20 +62,112 @@ class LiveStats:
     last_error: str
 
 
+def _decimate_minmax(
+    t_arr: np.ndarray,
+    y_map: dict[str, np.ndarray],
+    max_points: int,
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """对连续时间序列执行保峰值 min/max 包络抽取（每桶输出 [min, max] 两点，绝不丢失尖峰毛刺）。
+
+    使用向上取整步长 `stride = ceil(n / n_buckets_max)`，确保末端余数严格 `< stride`（< 1 像素）
+    并以独立 `[min, max]` 尾桶渲染，彻底消除旧版向下取整在右侧留下大段直线拖曳的问题。
+    """
+    n = len(t_arr)
+    if max_points < 4 or n <= max_points:
+        return t_arr, y_map
+
+    max_buckets = max(1, max_points // 2)
+    stride = (n + max_buckets - 1) // max_buckets
+    if stride <= 1:
+        return t_arr, y_map
+
+    n_full = n // stride
+    n_trim = n_full * stride
+    rem = n - n_trim
+    tail_pts = 2 if rem >= 2 else rem
+    out_len = n_full * 2 + tail_pts
+
+    t_blk = t_arr[:n_trim].reshape(n_full, stride)
+    t_out = np.empty(out_len, dtype=np.float64)
+    t_out[0 : n_full * 2 : 2] = t_blk[:, 0]
+    t_out[1 : n_full * 2 : 2] = t_blk[:, -1]
+    if rem >= 2:
+        t_out[-2] = t_arr[n_trim]
+        t_out[-1] = t_arr[-1]
+    elif rem == 1:
+        t_out[-1] = t_arr[-1]
+
+    out_y: dict[str, np.ndarray] = {}
+    for name, y in y_map.items():
+        y_blk = y[:n_trim].reshape(n_full, stride)
+        y_out = np.empty(out_len, dtype=y.dtype)
+        y_out[0 : n_full * 2 : 2] = y_blk.min(axis=1)
+        y_out[1 : n_full * 2 : 2] = y_blk.max(axis=1)
+        if rem >= 2:
+            y_tail = y[n_trim:]
+            y_out[-2] = y_tail.min()
+            y_out[-1] = y_tail.max()
+        elif rem == 1:
+            y_out[-1] = y[-1]
+        out_y[name] = y_out
+    return t_out, out_y
+
+
+def _append_rle_float(runs: list[tuple[int, float]], count: int, val: float) -> None:
+    if count <= 0:
+        return
+    if runs and runs[-1][1] == val:
+        runs[-1] = (runs[-1][0] + count, val)
+    else:
+        runs.append((count, val))
+
+
+def _append_rle_str(runs: list[tuple[int, str]], count: int, val: str) -> None:
+    if count <= 0:
+        return
+    if runs and runs[-1][1] == val:
+        runs[-1] = (runs[-1][0] + count, val)
+    else:
+        runs.append((count, val))
+
+
+def _expand_rle_float(runs: list[tuple[int, float]]) -> np.ndarray:
+    if not runs:
+        return np.empty(0, dtype=np.float64)
+    counts = np.array([c for c, _ in runs], dtype=np.int64)
+    vals = np.array([v for _, v in runs], dtype=np.float64)
+    return np.repeat(vals, counts)
+
+
+def _expand_rle_str(runs: list[tuple[int, str]]) -> list[str]:
+    out: list[str] = []
+    for c, v in runs:
+        out.extend([v] * c)
+    return out
+
+
 class LiveRingBuffer:
-    """预分配固定容量 NumPy 环形缓冲：支持 O(1) 批量追加与 O(W) 连续滑窗快照。"""
+    """惰性分配 NumPy 环形缓冲（通道 float32 / 时间戳 float64）：支持 O(1) 批量追加与两段零拷贝滑窗快照。"""
 
     def __init__(self, capacity: int = 200_000, max_channels: int = 16) -> None:
         self.capacity = int(capacity)
         self.max_channels = int(max_channels)
         self._lock = threading.Lock()
-        self._t = np.zeros(self.capacity, dtype=np.float64)
-        self._data = np.zeros((self.max_channels, self.capacity), dtype=np.float64)
+        self._t: np.ndarray | None = None
+        self._data: np.ndarray | None = None
+        self._alloc_ch = 0
         self._col_names: list[str] = []
         self._col_units: list[str] = []
         self._write_pos = 0
         self._count = 0
         self._latest: dict[str, float] = {}
+
+    def _ensure_allocated_locked(self, n_ch: int) -> None:
+        if self._t is None:
+            self._t = np.empty(self.capacity, dtype=np.float64)
+        if self._data is None or self._alloc_ch != n_ch:
+            self._data = np.empty((n_ch, self.capacity), dtype=np.float32)
+            self._alloc_ch = n_ch
 
     def configure(self, names: list[str], units: list[str]) -> None:
         n = min(len(names), self.max_channels)
@@ -80,6 +177,10 @@ class LiveRingBuffer:
             self._write_pos = 0
             self._count = 0
             self._latest = {}
+            # 若已分配且通道数发生变化，释放旧矩阵等待下次首帧按新通道数重分配
+            if self._data is not None and self._alloc_ch != n:
+                self._data = None
+                self._alloc_ch = 0
 
     def clear(self) -> None:
         with self._lock:
@@ -99,6 +200,8 @@ class LiveRingBuffer:
             n_ch = min(len(ch_arrays), len(self._col_names), self.max_channels)
             if n_ch == 0:
                 return
+            self._ensure_allocated_locked(n_ch)
+            assert self._t is not None and self._data is not None
             cap = self.capacity
             if m >= cap:
                 t_arr = t_arr[-cap:]
@@ -134,66 +237,94 @@ class LiveRingBuffer:
         names = list(cols.keys())[: self.max_channels]
         unit_list = [(units or {}).get(k, "") for k in names]
         self.configure(names, unit_list)
-        arrs = [np.asarray(cols[k], dtype=np.float64) for k in names]
+        arrs = [np.asarray(cols[k], dtype=np.float32) for k in names]
         self.append_batch(np.asarray(t_arr, dtype=np.float64), arrs)
 
     def latest_values(self) -> dict[str, float]:
         with self._lock:
             return dict(self._latest)
 
-    def snapshot(self, window_s: float | None = None, selected: list[str] | None = None) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-        """返回按时间升序排列的连续切片 (t_arr, {col_name: y_arr})。"""
-        with self._lock:
-            cnt = self._count
-            if cnt == 0 or not self._col_names:
-                return np.empty(0, dtype=np.float64), {}
-            cap = self.capacity
-            pos = self._write_pos
-            if cnt < cap:
-                t_all = self._t[:cnt].copy()
-                order_is_wrapped = False
-                start = 0
-            else:
-                start = pos
-                order_is_wrapped = start != 0
-                if order_is_wrapped:
-                    t_all = np.concatenate((self._t[start:], self._t[:start]))
-                else:
-                    t_all = self._t.copy()
+    def _slice_locked(
+        self,
+        window_s: float | None,
+        selected: list[str] | None,
+    ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """在持锁状态下使用两段零拷贝二分裁切仅复制目标时窗内数据。"""
+        cnt = self._count
+        if cnt == 0 or not self._col_names or self._t is None or self._data is None:
+            return np.empty(0, dtype=np.float64), {}
 
-            if window_s is not None and window_s > 0.0 and len(t_all) > 1:
-                t_cut = t_all[-1] - window_s
-                idx0 = int(np.searchsorted(t_all, t_cut, side="left"))
+        cap = self.capacity
+        pos = self._write_pos
+        want = set(selected) if selected is not None else set(self._col_names)
+        col_indices = [(c, name) for c, name in enumerate(self._col_names) if name in want and c < self._alloc_ch]
+        if not col_indices:
+            return np.empty(0, dtype=np.float64), {}
+
+        if cnt < cap:
+            t_seg = self._t[:cnt]
+            if window_s is not None and window_s > 0.0 and cnt > 1:
+                idx0 = int(np.searchsorted(t_seg, t_seg[-1] - window_s, side="left"))
             else:
                 idx0 = 0
-            t_out = t_all[idx0:]
-
-            want = set(selected) if selected is not None else set(self._col_names)
-            out: dict[str, np.ndarray] = {}
-            for c, name in enumerate(self._col_names):
-                if name not in want:
-                    continue
-                if cnt < cap:
-                    y_all = self._data[c, idx0:cnt].copy()
-                elif order_is_wrapped:
-                    part1 = self._data[c, start:]
-                    part2 = self._data[c, :start]
-                    n1 = len(part1)
-                    if idx0 >= n1:
-                        y_all = part2[idx0 - n1 :].copy()
-                    else:
-                        y_all = np.concatenate((part1[idx0:], part2))
-                else:
-                    y_all = self._data[c, idx0:].copy()
-                out[name] = y_all
+            t_out = t_seg[idx0:].copy()
+            out = {name: self._data[c, idx0:cnt].copy() for c, name in col_indices}
             return t_out, out
+
+        # 满环：逻辑序列为 [pos..cap) + [0..pos)
+        start = pos
+        if start == 0:
+            t_seg = self._t
+            if window_s is not None and window_s > 0.0 and cap > 1:
+                idx0 = int(np.searchsorted(t_seg, t_seg[-1] - window_s, side="left"))
+            else:
+                idx0 = 0
+            t_out = t_seg[idx0:].copy()
+            out = {name: self._data[c, idx0:].copy() for c, name in col_indices}
+            return t_out, out
+
+        t_p1 = self._t[start:]  # 较早段，长度 n1 = cap - start
+        t_p2 = self._t[:start]  # 较新段，长度 n2 = start (> 0)
+        if window_s is not None and window_s > 0.0:
+            t_cut = float(t_p2[-1]) - window_s
+            if t_cut >= float(t_p2[0]):
+                # 全部命中较新连续段，完全无需拼接！
+                i2 = int(np.searchsorted(t_p2, t_cut, side="left"))
+                t_out = t_p2[i2:].copy()
+                out = {name: self._data[c, i2:start].copy() for c, name in col_indices}
+                return t_out, out
+            i1 = int(np.searchsorted(t_p1, t_cut, side="left"))
+        else:
+            i1 = 0
+
+        t_out = np.concatenate((t_p1[i1:], t_p2))
+        out = {name: np.concatenate((self._data[c, start + i1 :], self._data[c, :start])) for c, name in col_indices}
+        return t_out, out
+
+    def snapshot(self, window_s: float | None = None, selected: list[str] | None = None) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """返回按时间升序排列的全分辨率连续切片 (t_arr, {col_name: y_arr})。"""
+        with self._lock:
+            return self._slice_locked(window_s, selected)
+
+    def snapshot_decimated(
+        self,
+        window_s: float | None = None,
+        selected: list[str] | None = None,
+        max_points: int = 4000,
+    ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """返回面向实时示波渲染的保峰值抽取切片（<= max_points 点，避免 200k 点直喂 pyqtgraph 掉帧）。"""
+        with self._lock:
+            t_out, out = self._slice_locked(window_s, selected)
+        if len(t_out) <= max_points:
+            return t_out, out
+        return _decimate_minmax(t_out, out, max_points)
 
 
 class LiveTelemetryEngine:
     """
     统一高频遥测采集与实时示波引擎：
-      - 后台串口读线程持续喂入 LiveRingBuffer (用于 60 FPS 实时示波)；
-      - 同时支持无损后台录波 (start_recording / stop_recording)，用于科研实验台零丢帧落盘；
+      - 后台串口读线程批合并（4 ms / 4 KB）+ NumPy 向量化快路径解帧喂入 LiveRingBuffer；
+      - 后台无损录波采用原始字节 + RLE 元数据（JustFloat 内存直降 16×，零 GC 卡顿）；
       - 兼容 bin32 (自动识别 16/17/18)、VOFA+ JustFloat (任意 1..12 ch) 与通用 ASCII CSV。
     """
 
@@ -204,10 +335,12 @@ class LiveTelemetryEngine:
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
         self._raw_buf = bytearray()
+        self._pending_clear = False
+        self._dtype_cache: dict[tuple[int, int | None, bool], np.dtype] = {}
 
         self.device = ""
         self.baudrate = 115200
-        self.protocol = "bin32"  # "bin32" | "justfloat" | "csv_ascii"
+        self.protocol = "bin32"  # "bin32" | "justfloat" | "csv_ascii" | "off"
         self.fs_foc_hz = 20000.0
         self.div = 1
         self.schema_id = 16
@@ -233,14 +366,16 @@ class LiveTelemetryEngine:
         self._eff_hz = 0.0
         self._last_error = ""
 
-        # 后台无损录波状态
+        # 后台无损录波状态（bin32 原字节 + JustFloat 原 <f4 字节 + RLE 元数据）
         self._recording = False
         self._rec_t0 = 0.0
         self._rec_phase = "idle"
+        self._rec_count = 0
         self._rec_bin = bytearray()
-        self._rec_jf: list[tuple[float, str, tuple[float, ...]]] = []
-        self._rec_rx_ts: list[float] = []
-        self._rec_phases: list[str] = []
+        self._rec_jf_raw = bytearray()
+        self._rec_jf_nch = 4
+        self._rec_ts_runs: list[tuple[int, float]] = []
+        self._rec_phase_runs: list[tuple[int, str]] = []
         self._rec_resync0 = 0
         self._rec_bad_crc0 = 0
         self._rec_drops0 = 0
@@ -250,6 +385,14 @@ class LiveTelemetryEngine:
     def _resolve_schema(self, sid: int) -> tp.TelemSchema | None:
         return tp.resolve_telem_schema(sid, sensor_type=self.sensor_type, has_adrc=self.has_adrc)
 
+    def _get_bin32_dtype(self, schema: tp.TelemSchema) -> np.dtype:
+        key = (schema.group_id, self.sensor_type, self.has_adrc)
+        dt = self._dtype_cache.get(key)
+        if dt is None:
+            dt = tp.build_bin32_dtype(schema)
+            self._dtype_cache[key] = dt
+        return dt
+
     def set_board_context(self, *, sensor_type: int | None = None, has_adrc: bool = True) -> None:
         """依据 0xFE0E (传感器类型) 与 0xFE1C (速度环架构) 切换标准遥测组的语义列名与单位。"""
         want_adrc = bool(has_adrc)
@@ -257,8 +400,10 @@ class LiveTelemetryEngine:
             changed = (self.sensor_type != sensor_type) or (self.has_adrc != want_adrc)
             self.sensor_type = sensor_type
             self.has_adrc = want_adrc
-            if changed and self.protocol in ("bin32", "justfloat"):
-                self._apply_ring_schema()
+            if changed:
+                self._dtype_cache.clear()
+                if self.protocol in ("bin32", "justfloat"):
+                    self._apply_ring_schema()
 
     def _apply_ring_schema(self) -> None:
         if self.protocol == "off":
@@ -318,7 +463,11 @@ class LiveTelemetryEngine:
                 self.div = int(div)
             if jf_channels is not None and 1 <= jf_channels <= 12:
                 self.jf_channels = int(jf_channels)
-            self._raw_buf.clear()
+            # WB-8：后台读线程运行时严禁跨线程直接修改 _raw_buf，置位标志交由读线程安全清空
+            self._pending_clear = True
+            if self._thread is None or not self._thread.is_alive():
+                self._raw_buf.clear()
+                self._pending_clear = False
             self._seq_initialized = False
             self._foc_tick_acc = 0
             self._jf_sample_idx = 0
@@ -342,7 +491,7 @@ class LiveTelemetryEngine:
                 bytesize=8,
                 parity="N",
                 stopbits=1,
-                timeout=0.02,
+                timeout=0.005,
             )
             try:
                 ser.dtr = True
@@ -360,6 +509,7 @@ class LiveTelemetryEngine:
             self.device = device
             self.baudrate = baudrate
             self._raw_buf.clear()
+            self._pending_clear = False
             self._seq_initialized = False
             self._foc_tick_acc = 0
             self._jf_sample_idx = 0
@@ -405,7 +555,10 @@ class LiveTelemetryEngine:
             except Exception:
                 pass
         with self._lock:
-            self._raw_buf.clear()
+            self._pending_clear = True
+            if self._thread is None or not self._thread.is_alive():
+                self._raw_buf.clear()
+                self._pending_clear = False
 
     def reset_counters(self) -> None:
         with self._lock:
@@ -428,7 +581,6 @@ class LiveTelemetryEngine:
             else:
                 sc = self._resolve_schema(self.schema_id)
                 code = sc.code if (sc is not None and self.protocol != "csv_ascii") else self.protocol
-            rec_cnt = len(self._rec_rx_ts)
             return LiveStats(
                 connected=(self._ser is not None and not self._stop_evt.is_set()),
                 protocol=self.protocol,
@@ -442,7 +594,7 @@ class LiveTelemetryEngine:
                 bad_crc=self._bad_crc,
                 resync_bytes=self._resync_bytes,
                 recording=self._recording,
-                recorded_frames=rec_cnt,
+                recorded_frames=self._rec_count,
                 last_error=self._last_error,
             )
 
@@ -454,9 +606,11 @@ class LiveTelemetryEngine:
         now = time.monotonic()
         with self._lock:
             self._rec_bin = bytearray()
-            self._rec_jf = []
-            self._rec_rx_ts = []
-            self._rec_phases = []
+            self._rec_jf_raw = bytearray()
+            self._rec_jf_nch = self.jf_channels
+            self._rec_ts_runs = []
+            self._rec_phase_runs = []
+            self._rec_count = 0
             self._rec_t0 = now
             self._rec_phase = phase
             self._rec_resync0 = self._resync_bytes
@@ -469,7 +623,7 @@ class LiveTelemetryEngine:
         now = time.monotonic()
         with self._lock:
             self._rec_phase = phase
-            return len(self._rec_rx_ts), now - self._rec_t0
+            return self._rec_count, now - self._rec_t0
 
     def stop_recording(self) -> dict[str, Any]:
         with self._lock:
@@ -477,21 +631,32 @@ class LiveTelemetryEngine:
             proto = self.protocol
             sid = self.schema_id
             bin_bytes = bytes(self._rec_bin)
-            jf_rows = self._rec_jf
-            rx_ts = self._rec_rx_ts
-            phases = self._rec_phases
+            jf_raw = bytes(self._rec_jf_raw)
+            jf_nch = max(1, self._rec_jf_nch)
+            ts_runs = self._rec_ts_runs
+            ph_runs = self._rec_phase_runs
             resync_d = self._resync_bytes - self._rec_resync0
             bad_crc_d = self._bad_crc - self._rec_bad_crc0
             drops_d = self._seq_drops - self._rec_drops0
             self._rec_bin = bytearray()
-            self._rec_jf = []
-            self._rec_rx_ts = []
-            self._rec_phases = []
+            self._rec_jf_raw = bytearray()
+            self._rec_ts_runs = []
+            self._rec_phase_runs = []
+            self._rec_count = 0
+
+        rx_ts = _expand_rle_float(ts_runs)
+        phases = _expand_rle_str(ph_runs)
+        frame_bytes = jf_nch * 4
+        if jf_raw and (len(jf_raw) % frame_bytes) == 0:
+            jf_matrix = np.frombuffer(jf_raw, dtype="<f4").reshape(-1, jf_nch).copy()
+        else:
+            jf_matrix = np.empty((0, jf_nch), dtype=np.float32)
+
         return {
             "protocol": proto,
             "schema_id": sid,
             "bin_frames": bin_bytes,
-            "jf_rows": jf_rows,
+            "jf_matrix": jf_matrix,
             "rx_ts": rx_ts,
             "phases": phases,
             "resync_bytes": resync_d,
@@ -513,77 +678,108 @@ class LiveTelemetryEngine:
         self.feed_raw_bytes(chunk, rx_ts=rx_ts)
 
     def _feed_bin32(self, buf: bytearray, rx_ts: float) -> None:
-        with self._lock:
-            cur_sid = self.schema_id
-            fs_foc = self.fs_foc_hz
-            div = self.div
+        n = len(buf)
+        if n < tp.BIN_FRAME_BYTES:
+            return
 
-        accepted = bytearray()
+        accepted: bytes | bytearray
         accepted_sid: int | None = None
         accepted_cnt = 0
         drop_total = 0
         bad_crc = 0
 
-        idx = 0
-        n = len(buf)
-        while n - idx >= tp.BIN_FRAME_BYTES:
-            if buf[idx] == 0xAA and buf[idx + 1] == 0x55:
-                sid = buf[idx + 4]
-                if sid == tp.BIN_SCHEMA_CHAN_ID:
-                    crc_rx = buf[idx + 30] | (buf[idx + 31] << 8)
-                    if tp.crc16_modbus(buf[idx : idx + tp.BIN_BODY_BYTES]) == crc_rx:
-                        idx += tp.BIN_FRAME_BYTES
-                        continue
-                if sid in tp.TELEM_SCHEMAS and tp.TELEM_SCHEMAS[sid].is_binary:
-                    crc_rx = buf[idx + 30] | (buf[idx + 31] << 8)
-                    if tp.crc16_modbus(buf[idx : idx + tp.BIN_BODY_BYTES]) == crc_rx:
-                        if accepted_sid is None:
-                            accepted_sid = sid
-                        if sid != accepted_sid:
-                            break  # schema switched mid-chunk; flush first batch then process rest
-                        accepted.extend(buf[idx : idx + tp.BIN_FRAME_BYTES])
-                        accepted_cnt += 1
-                        idx += tp.BIN_FRAME_BYTES
-                        continue
-                    bad_crc += 1
-                idx += 1
-                drop_total += 1
-                continue
+        # 向量化快路径：对齐帧块（99.9%+ 稳态高频流一次校验整批）
+        fast_ok = False
+        if buf[0] == 0xAA and buf[1] == 0x55:
+            sid0 = buf[4]
+            if sid0 in _BIN_SCHEMA_IDS:
+                n_cand = n // tp.BIN_FRAME_BYTES
+                if n_cand >= 1:
+                    byte_len = n_cand * tp.BIN_FRAME_BYTES
+                    raw = np.frombuffer(buf, dtype=np.uint8, count=byte_len).reshape(n_cand, tp.BIN_FRAME_BYTES)
+                    if (
+                        bool(np.all(raw[:, 0] == 0xAA))
+                        and bool(np.all(raw[:, 1] == 0x55))
+                        and bool(np.all(raw[:, 4] == sid0))
+                    ):
+                        crc_rx = raw[:, 30].astype(np.uint16) | (raw[:, 31].astype(np.uint16) << np.uint16(8))
+                        crc_calc = tp.crc16_modbus_batch(raw[:, : tp.BIN_BODY_BYTES])
+                        if bool(np.all(crc_calc == crc_rx)):
+                            accepted = bytes(buf[:byte_len])
+                            del raw
+                            del buf[:byte_len]
+                            accepted_sid = int(sid0)
+                            accepted_cnt = n_cand
+                            fast_ok = True
+                    if not fast_ok:
+                        del raw
 
-            nxt = buf.find(tp.BIN_SYNC, idx + 1)
-            if nxt < 0:
-                keep = 1 if buf[-1] == 0xAA else 0
-                drop_total += (n - idx) - keep
-                idx = n - keep
-                break
-            drop_total += nxt - idx
-            idx = nxt
+        if not fast_ok:
+            # 失步、杂包、嵌入 0xFE 身份帧或中途切 schema 时无缝回退逐字节重同步
+            acc_buf = bytearray()
+            idx = 0
+            while n - idx >= tp.BIN_FRAME_BYTES:
+                if buf[idx] == 0xAA and buf[idx + 1] == 0x55:
+                    sid = buf[idx + 4]
+                    if sid == tp.BIN_SCHEMA_CHAN_ID:
+                        crc_rx = buf[idx + 30] | (buf[idx + 31] << 8)
+                        if tp.crc16_modbus(buf[idx : idx + tp.BIN_BODY_BYTES]) == crc_rx:
+                            idx += tp.BIN_FRAME_BYTES
+                            continue
+                    if sid in _BIN_SCHEMA_IDS:
+                        crc_rx = buf[idx + 30] | (buf[idx + 31] << 8)
+                        if tp.crc16_modbus(buf[idx : idx + tp.BIN_BODY_BYTES]) == crc_rx:
+                            if accepted_sid is None:
+                                accepted_sid = sid
+                            if sid != accepted_sid:
+                                break
+                            acc_buf.extend(buf[idx : idx + tp.BIN_FRAME_BYTES])
+                            accepted_cnt += 1
+                            idx += tp.BIN_FRAME_BYTES
+                            continue
+                        bad_crc += 1
+                    idx += 1
+                    drop_total += 1
+                    continue
 
-        if idx > 0:
-            del buf[:idx]
-        if len(buf) > _RAW_BUF_MAX:
-            excess = len(buf) - (tp.BIN_FRAME_BYTES - 1)
-            del buf[:excess]
-            drop_total += excess
+                nxt = buf.find(tp.BIN_SYNC, idx + 1)
+                if nxt < 0:
+                    keep = 1 if buf[-1] == 0xAA else 0
+                    drop_total += (n - idx) - keep
+                    idx = n - keep
+                    break
+                drop_total += nxt - idx
+                idx = nxt
+
+            if idx > 0:
+                del buf[:idx]
+            if len(buf) > _RAW_BUF_MAX:
+                excess = len(buf) - (tp.BIN_FRAME_BYTES - 1)
+                del buf[:excess]
+                drop_total += excess
+            accepted = acc_buf
 
         if accepted_cnt == 0 and drop_total == 0 and bad_crc == 0:
             return
 
         if accepted_cnt > 0 and accepted_sid is not None:
+            # 单次加锁完成 schema 检查、dtype 查表、seq 解缠绕、统计与录制追加
             with self._lock:
+                cur_sid = self.schema_id
+                fs_foc = self.fs_foc_hz
+                div = self.div
                 schema = self._resolve_schema(accepted_sid) or tp.TELEM_SCHEMAS[accepted_sid]
                 if accepted_sid != cur_sid:
                     self.schema_id = accepted_sid
                     self._seq_initialized = False
                     self._foc_tick_acc = 0
                     self._apply_ring_schema()
+                dt = self._get_bin32_dtype(schema)
 
-            dt = tp.build_bin32_dtype(schema)
-            arr = np.frombuffer(accepted, dtype=dt, count=accepted_cnt)
-            seqs = arr["seq"].astype(np.int64)
-            flags = arr["flags"]
+                arr = np.frombuffer(accepted, dtype=dt, count=accepted_cnt)
+                seqs = arr["seq"].astype(np.int64)
+                flags = arr["flags"]
 
-            with self._lock:
                 step = max(1, div)
                 ticks = np.empty(accepted_cnt, dtype=np.int64)
                 drops_batch = 0
@@ -624,13 +820,14 @@ class LiveTelemetryEngine:
                     rel_t = rx_ts - self._rec_t0
                     ph = self._rec_phase
                     self._rec_bin.extend(accepted)
-                    self._rec_rx_ts.extend([rel_t] * accepted_cnt)
-                    self._rec_phases.extend([ph] * accepted_cnt)
+                    _append_rle_float(self._rec_ts_runs, accepted_cnt, rel_t)
+                    _append_rle_str(self._rec_phase_runs, accepted_cnt, ph)
+                    self._rec_count += accepted_cnt
 
-            ch_arrays = [f.convert_array(arr[f.name]) for f in schema.fields]
-            ch_arrays.append((flags & 0x07).astype(np.float64))
-            ch_arrays.append(((flags >> 3) & 0x07).astype(np.float64))
-            ch_arrays.append(((flags >> 6) & 0x01).astype(np.float64))
+            ch_arrays = [f.convert_array(arr[f.name]).astype(np.float32, copy=False) for f in schema.fields]
+            ch_arrays.append((flags & 0x07).astype(np.float32))
+            ch_arrays.append(((flags >> 3) & 0x07).astype(np.float32))
+            ch_arrays.append(((flags >> 6) & 0x01).astype(np.float32))
             self.ring.append_batch(t_arr, ch_arrays)
         else:
             with self._lock:
@@ -642,50 +839,77 @@ class LiveTelemetryEngine:
             n_ch = self.jf_channels
             sid = self.schema_id
             fs_eff = self.fs_foc_hz / float(max(1, self.div))
+            sc = self._resolve_schema(sid)
 
         frame_bytes = (n_ch + 1) * 4
-        fmt = f"<{n_ch}f"
-        frames_out: list[tuple[float, ...]] = []
+        if len(buf) < frame_bytes:
+            return
+
+        payload_bytes = n_ch * 4
+        mat_f32: np.ndarray | None = None
+        raw_payload_bytes: bytes | bytearray = b""
         drop_total = 0
 
-        while len(buf) >= frame_bytes:
-            if buf[frame_bytes - 4 : frame_bytes] == tp.JUSTFLOAT_TAIL:
-                vals = struct.unpack_from(fmt, buf, 0)
-                if all(math.isfinite(v) and abs(v) <= _INT32_FLOAT_BOUND for v in vals):
-                    del buf[:frame_bytes]
-                    frames_out.append(vals)
-                    continue
+        # 向量化快路径：整批对齐帧直接零循环校验帧尾并解包 <f4
+        if buf[payload_bytes:frame_bytes] == tp.JUSTFLOAT_TAIL:
+            n_cand = len(buf) // frame_bytes
+            if n_cand >= 1:
+                byte_len = n_cand * frame_bytes
+                raw = np.frombuffer(buf, dtype=np.uint8, count=byte_len).reshape(n_cand, frame_bytes)
+                if bool(np.all(raw[:, payload_bytes:] == _JF_TAIL_U8)):
+                    pay_u8 = np.ascontiguousarray(raw[:, :payload_bytes])
+                    cand_f32 = np.frombuffer(pay_u8, dtype="<f4").reshape(n_cand, n_ch)
+                    if bool(np.all(np.isfinite(cand_f32) & (np.abs(cand_f32) <= _INT32_FLOAT_BOUND))):
+                        mat_f32 = cand_f32.copy()
+                        raw_payload_bytes = pay_u8.tobytes()
+                        del cand_f32, pay_u8, raw
+                        del buf[:byte_len]
+                    else:
+                        del cand_f32, pay_u8, raw
+                else:
+                    del raw
 
-            pos = buf.find(tp.JUSTFLOAT_TAIL)
-            if pos < 0:
-                if len(buf) > _RAW_BUF_MAX:
-                    drop = len(buf) - (frame_bytes - 1)
-                    del buf[:drop]
-                    drop_total += drop
-                break
+        if mat_f32 is None:
+            fmt = f"<{n_ch}f"
+            raw_acc = bytearray()
+            while len(buf) >= frame_bytes:
+                if buf[payload_bytes:frame_bytes] == tp.JUSTFLOAT_TAIL:
+                    vals = struct.unpack_from(fmt, buf, 0)
+                    if all(math.isfinite(v) and abs(v) <= _INT32_FLOAT_BOUND for v in vals):
+                        raw_acc.extend(buf[:payload_bytes])
+                        del buf[:frame_bytes]
+                        continue
 
-            if pos >= n_ch * 4:
-                off = pos - n_ch * 4
-                vals = struct.unpack_from(fmt, buf, off)
-                if all(math.isfinite(v) and abs(v) <= _INT32_FLOAT_BOUND for v in vals):
-                    del buf[: pos + 4]
-                    drop_total += off
-                    frames_out.append(vals)
-                    continue
+                pos = buf.find(tp.JUSTFLOAT_TAIL)
+                if pos < 0:
+                    if len(buf) > _RAW_BUF_MAX:
+                        drop = len(buf) - (frame_bytes - 1)
+                        del buf[:drop]
+                        drop_total += drop
+                    break
 
-            del buf[: pos + 4]
-            drop_total += pos + 4
+                if pos >= payload_bytes:
+                    off = pos - payload_bytes
+                    vals = struct.unpack_from(fmt, buf, off)
+                    if all(math.isfinite(v) and abs(v) <= _INT32_FLOAT_BOUND for v in vals):
+                        raw_acc.extend(buf[off:pos])
+                        del buf[: pos + 4]
+                        drop_total += off
+                        continue
 
-        if not frames_out and drop_total == 0:
+                del buf[: pos + 4]
+                drop_total += pos + 4
+
+            if raw_acc:
+                mat_f32 = np.frombuffer(raw_acc, dtype="<f4").reshape(-1, n_ch).copy()
+                raw_payload_bytes = raw_acc
+
+        m = int(mat_f32.shape[0]) if mat_f32 is not None else 0
+        if m == 0 and drop_total == 0:
             return
 
         with self._lock:
-            sc = self._resolve_schema(sid)
-        use_schema = sc is not None and (not sc.is_binary) and len(sc.fields) == n_ch
-
-        with self._lock:
             self._resync_bytes += drop_total
-            m = len(frames_out)
             if m == 0:
                 return
             idx0 = self._jf_sample_idx
@@ -694,16 +918,19 @@ class LiveTelemetryEngine:
             if self._recording:
                 rel_t = rx_ts - self._rec_t0
                 ph = self._rec_phase
-                self._rec_jf.extend((rel_t, ph, v) for v in frames_out)
-                self._rec_rx_ts.extend([rel_t] * m)
-                self._rec_phases.extend([ph] * m)
+                self._rec_jf_nch = n_ch
+                self._rec_jf_raw.extend(raw_payload_bytes)
+                _append_rle_float(self._rec_ts_runs, m, rel_t)
+                _append_rle_str(self._rec_phase_runs, m, ph)
+                self._rec_count += m
 
-        mat = np.asarray(frames_out, dtype=np.float64)
+        assert mat_f32 is not None
+        use_schema = sc is not None and (not sc.is_binary) and len(sc.fields) == n_ch
         t_arr = (np.arange(idx0, idx0 + m, dtype=np.float64)) / fs_eff
         if use_schema and sc is not None:
-            ch_arrays = [sc.fields[c].convert_array(mat[:, c]) for c in range(n_ch)]
+            ch_arrays = [sc.fields[c].convert_array(mat_f32[:, c].astype(np.float64)).astype(np.float32) for c in range(n_ch)]
         else:
-            ch_arrays = [mat[:, c] for c in range(n_ch)]
+            ch_arrays = [mat_f32[:, c] for c in range(n_ch)]
         self.ring.append_batch(t_arr, ch_arrays)
 
     def _feed_csv_ascii(self, buf: bytearray, rx_ts: float) -> None:
@@ -730,7 +957,7 @@ class LiveTelemetryEngine:
             self.ring.configure([f"ch{i}" for i in range(max_cols)], [""] * max_cols)
 
         m = len(rows)
-        mat = np.zeros((m, max_cols), dtype=np.float64)
+        mat = np.zeros((m, max_cols), dtype=np.float32)
         for i, r in enumerate(rows):
             mat[i, : len(r)] = r
 
@@ -751,20 +978,25 @@ class LiveTelemetryEngine:
             if self._recording:
                 rel_t = rx_ts - self._rec_t0
                 ph = self._rec_phase
-                self._rec_jf.extend((rel_t, ph, tuple(mat[i])) for i in range(m))
-                self._rec_rx_ts.extend([rel_t] * m)
-                self._rec_phases.extend([ph] * m)
+                self._rec_jf_nch = max_cols
+                self._rec_jf_raw.extend(mat.astype("<f4", copy=False).tobytes())
+                _append_rle_float(self._rec_ts_runs, m, rel_t)
+                _append_rle_str(self._rec_phase_runs, m, ph)
+                self._rec_count += m
 
         self.ring.append_batch(t_arr, [mat[:, c] for c in range(max_cols)])
 
     def _feed_chunk(self, chunk: bytes, rx_ts: float) -> None:
         buf = self._raw_buf
-        buf.extend(chunk)
         with self._lock:
+            if self._pending_clear:
+                buf.clear()
+                self._pending_clear = False
             proto = self.protocol
         if proto == "off":
             buf.clear()
             return
+        buf.extend(chunk)
         if proto == "bin32":
             self._feed_bin32(buf, rx_ts)
         elif proto == "justfloat":
@@ -774,26 +1006,44 @@ class LiveTelemetryEngine:
 
     def _reader_loop(self) -> None:
         io_broken = False
+        batch = bytearray()
+        batch_t0 = 0.0
         while not self._stop_evt.is_set():
             ser = self._ser
             if ser is None:
                 break
             try:
                 waiting = int(getattr(ser, "in_waiting", 0) or 0)
-                chunk = ser.read(max(waiting, 1024))
+                chunk = ser.read(max(waiting, 4096))
             except Exception as exc:
                 with self._lock:
                     self._last_error = str(exc)
                 io_broken = True
                 break
+
+            now = time.monotonic()
             if chunk:
-                self._feed_chunk(chunk, time.monotonic())
-                # 若发生 mid-chunk schema 切换导致剩余完整帧未消费，立即继续解析
-                while len(self._raw_buf) >= tp.BIN_FRAME_BYTES and self.protocol == "bin32":
-                    before = len(self._raw_buf)
-                    self._feed_bin32(self._raw_buf, time.monotonic())
-                    if len(self._raw_buf) == before:
-                        break
+                if not batch:
+                    batch_t0 = now
+                batch.extend(chunk)
+                # 读端批合并：累计满 4 KB 或 4 ms 再交付解帧，消除 64 B USB 分包高频开销
+                if len(batch) < 4096 and (now - batch_t0) < 0.004:
+                    continue
+            elif not batch:
+                continue
+            elif (now - batch_t0) < 0.004:
+                continue
+
+            payload = bytes(batch)
+            batch.clear()
+            self._feed_chunk(payload, now)
+            # 若发生 mid-chunk schema 切换导致剩余完整帧未消费，立即继续解析
+            while len(self._raw_buf) >= tp.BIN_FRAME_BYTES and self.protocol == "bin32":
+                before = len(self._raw_buf)
+                self._feed_bin32(self._raw_buf, time.monotonic())
+                if len(self._raw_buf) == before:
+                    break
+
         if io_broken and not self._stop_evt.is_set():
             ser = self._ser
             self._ser = None

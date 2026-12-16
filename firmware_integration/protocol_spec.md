@@ -74,7 +74,7 @@
 | `0xFE1A` | `SYS_SPD_MAX_PU` | Q16 | 速度模式最大目标幅值（PU，如 `1.0 PU = 65536`） |
 | `0xFE1C` | `SYS_REG_TYPES` | U32 | 调节器类型打包 `(Pos<<24)\|(Spd<<16)\|(Iq<<8)\|Id`（`0=NONE, 1=PI, 2=IP, 3=PD, 4=LSEF`） |
 | `0xFE1E` | `OD_EPOCH` | U32 | 参数修订纪元号：上电初始化为 `1`，**每次有效改参后自增 1**（上位机据此按需刷新参数表，极大省带宽） |
-| `0xFE20` | `NVM_STATE` | U32 | NVM 状态字：`b0..7=State(0=IDLE,1=BUSY,2=READY,3=ERR)`、`b8=Dirty`、`b16..23=LastResult`（无 NVM 填 `0`） |
+| `0xFE20` | `NVM_STATE` | U32 | NVM 状态字：`b0..7=State(0=UNINIT,1=IDLE,2=PENDING,3=BUSY,4=ERROR,5=DEBOUNCING)`、`b8=Dirty`、`b16..23=LastResult`（无 NVM 填 `0`） |
 | `0xFE22` | `OD_SCHEMA_HASH` | HEX32 | `od_profile.json` 的 32 位 FNV-1a 契约指纹（由 `pmsm_cli.py od-check --emit-schema` 生成；**填 `0` 表示跳过强指纹校验**，适合快速原型期） |
 | `0xFE24` | `SYS_CORE_VER` | VER32 | 底层控制算法/内核版本（可选，无独立内核可填 `0`） |
 
@@ -85,7 +85,7 @@
 | 基址 | 名称 | 类型 | 说明 |
 | :---: | --- | :---: | --- |
 | `0x0000` | `FAULT_CODE` | U32 | 故障码位掩码（`0` = 无故障） |
-| `0x0002` | `MAIN_STATE` | U32 | 主状态机：`0=INIT, 1=DIAG, 2=CALIB, 3=IDLE, 4=READY, 5=RUN, 6=RAMPDN, 7=FAULT` |
+| `0x0002` | `MAIN_STATE` | U32 | 主状态机：`0=INIT, 1=DIAG, 2=CALIB, 3=IDLE, 4=READY, 5=RUN, 6=RAMPDN, 7=FAULT, 8=ALIGN` |
 | `0x0004` | `SPD_FBK` | Q16 | 机械转速反馈（PU） |
 | `0x0006` | `IQ_FBK` | Q16 | 交轴电流反馈 `Iq`（PU） |
 | `0x0008` | `ID_FBK` | Q16 | 直轴电流反馈 `Id`（PU） |
@@ -124,6 +124,20 @@
 - `0x03`：非法数据值（越界 / 超步长 / 错误魔数）
 - `0x04`：协议锁定或底层硬件故障
 - `0x06`：运行态门控拒绝（需停机后修改）或 NVM 忙
+
+### 2.7 可选能力裁剪速查表（能力驱动 UI 隐出 + 内部总线静默断链）
+
+`0x011E (SYS_CMD)` 的地址与魔数（`0xA55A0001` 存盘 / `0xA55A0002` 软复位）、`0x0106/0x011C` 遥测控制及 `0x010E..0x0116` 矢量影子给定均为**标准化可选能力**，非强制实现。上位机建链读取 `0xFE0A (SYS_CHAN_CAPS)` 与 `0xFE0C (SYS_MOTOR_CAPS)` 后，将通过统一能力解析器同步完成**双层闭环**：**未声明能力的 UI 控件直接隐出，且内部引擎与后台轮询/安全退出彻底断链（零无效帧下发）**。
+
+| 固件裁剪场景 | `0xFE0A / 0xFE0C` 位配置 | 上位机自动行为（L3 界面 + L1 总线引擎） |
+| --- | --- | --- |
+| **纯 RAM 在线调参（无 NVM）** | `0xFE0A` 清零 `b3 (SYS_NVM)` | 隐出「保存至 NVM」按钮与 NVM 脏态徽章，顶栏提示 `纯RAM`、权限列标 `可读写 (RW·RAM)`；200 ms 轮询不再读 `0xFE20`，台架 `nvm` 组自动 `SKIP`。**`stop_only` 运行态安全锁定不受影响**；建议搭配「导出/对比快照」留存参数后回写代码默认值。 |
+| **无软复位（仅硬件复位/断电重启）** | `0xFE0A` 清零 `b4 (SYS_RESET)` | 隐出「软复位」按钮；「安全退出」流程自动跳过 `SYS_CMD=0xA55A0002` 步骤，不再发送软复位帧。 |
+| **仅单口 Modbus（无高速示波/日志口）** | `0xFE0A` 清零 `b1 (DATA_TELEM)` / `b2 (LOG_UART)` | 隐出顶栏 `DATA` / `LOG` 入口、隐藏「自动化实验」页与示波器遥测源栏；200/600 ms 轮询、建链同步与安全退出均**零访问** `0x0106` / `0x011C`。 |
+| **精简控制模式（如仅速度闭环，无刹车/矢量）** | `0xFE0C` 仅置位 `b21 (MODE_VELOCITY)`，清零 `b5 (HW_BRAKE)`、`b19/b20` | 隐出「停机策略」行、「电流/电压矢量展开区」及未声明模式；200/600 ms 轮询与安全退出不再读写 `0x011A` 及 `0x010E..0x0116`。 |
+| **无相电流/温度传感器** | `0xFE0C` 清零 `b0 (HW_PHASE_CUR)` / `b2 (HW_TEMP)` | 顶栏自动隐出 `Iq` / `温度` 状态胶囊，避免恒显无意义的 `0.000` / `0.0 °C`。 |
+
+> 防御兜底约定：即使第三方工具绕过 UI 手工写入未声明的 `SYS_CMD` 或未激活寄存器，固件侧也应返回 `0x02 (ILLEGAL DATA ADDRESS)`（参考 [`minimal_c_slave/pmsm_wb_slave.c`](minimal_c_slave/pmsm_wb_slave.c)）。若旧原型固件将 `0xFE0A` 或 `0xFE0C` 全填 `0`，上位机按宽松兼容策略保留全部入口。
 
 ---
 

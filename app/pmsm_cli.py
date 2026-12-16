@@ -9,6 +9,7 @@ PMSM SDK V3 — 统一上位机工具箱入口（分级菜单 + CLI 子命令直
   - telem     双口 20 kHz 自动化波形采集（Modbus + USB-CDC，32 B/12ch 或 VOFA+）
   - gui       macOS/跨平台桌面上位机 Workbench（三口并发：实时示波/实验台/控制台/串口终端）
   - probe     三通道只读身份探测与 UID32 自动配对诊断（CMD 0xFE00 / DATA 0xFE / LOG ASCII）
+  - sim       离线虚拟三通道固件仿真器（POSIX PTY，免硬件验收 full/release/minimal/legacy 画像）
   - self-test 零串口纯 Python 电流极性与霍尔代数、遥测协议离线自检
 
 交互分级菜单:
@@ -43,15 +44,6 @@ _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
-import _bench_comm as bc  # noqa: E402
-import _bench_diag as bd  # noqa: E402
-import _bench_suite as bs  # noqa: E402
-import _modbus_core as mc  # noqa: E402
-import _od_profile as op  # noqa: E402
-import _ota_updater as ota  # noqa: E402
-import _telem_capture as tc  # noqa: E402
-import _telem_proto as tp  # noqa: E402
-
 _USAGE = """用法:
   pmsm_cli.py                       启动交互式分级主菜单
   pmsm_cli.py console [args...]     单口 Modbus RTU 交互控制台 (别名: c)
@@ -61,6 +53,7 @@ _USAGE = """用法:
   pmsm_cli.py telem [args...]       双口 20 kHz 波形自动化采集 (32B/12ch 或 VOFA+, 别名: t)
   pmsm_cli.py gui                   启动桌面上位机 PMSM Workbench (别名: workbench, wb, g)
   pmsm_cli.py probe [--dump-od]     扫描空闲串口并执行三通道只读握手与 UID32 配对 (别名: p)
+  pmsm_cli.py sim [args...]         启动离线虚拟三通道固件仿真器 (支持 --profile full|release|minimal|legacy --gui)
   pmsm_cli.py od-check <json>       校验外部 od_profile.json，可选核对 app_dict.h 并生成 app_od_schema.h (别名: od)
   pmsm_cli.py self-test             零串口离线算法、遥测二进制协议与外部 OD 校验自检
 
@@ -75,6 +68,10 @@ def _run_workbench(rest: list[str]) -> int:
 
 
 def _run_probe(rest: list[str]) -> int:
+    import _bench_comm as bc
+    import _modbus_core as mc
+    import _od_profile as op
+
     parser = argparse.ArgumentParser(
         prog="pmsm_cli.py probe",
         description="PMSM SDK V3 — 三通道只读身份握手探测 (CMD 0xFE00 / DATA 0xFE / LOG ASCII)",
@@ -184,6 +181,8 @@ def _run_probe(rest: list[str]) -> int:
 
 
 def _run_od_check(rest: list[str]) -> int:
+    import _od_profile as op
+
     parser = argparse.ArgumentParser(
         prog="pmsm_cli.py od-check",
         description="校验外部 od_profile.json 规则、核对 app_dict.h 地址并生成 Config/app_od_schema.h",
@@ -218,6 +217,11 @@ def _run_od_check(rest: list[str]) -> int:
 
 
 def _run_all_self_tests() -> int:
+    import _bench_diag as bd
+    import _od_profile as op
+    import _ota_updater as ota
+    import _telem_proto as tp
+
     rc = bd.run_offline_self_test()
     if rc != 0:
         return rc
@@ -228,6 +232,8 @@ def _run_all_self_tests() -> int:
 
 
 def _run_interactive_hub() -> int:
+    import _bench_comm as bc
+
     while True:
         print(
             """
@@ -256,12 +262,20 @@ def _run_interactive_hub() -> int:
 
         try:
             if raw == "1":
-                mc.run_console([], propagate_cancel=True)
+                import _modbus_cli as mcli
+
+                mcli.run_console([], propagate_cancel=True)
             elif raw == "2":
-                mc.run_diag([], propagate_cancel=True)
+                import _modbus_cli as mcli
+
+                mcli.run_diag([], propagate_cancel=True)
             elif raw == "3":
+                import _bench_suite as bs
+
                 bs.main([], propagate_cancel=True)
             elif raw == "4":
+                import _telem_capture as tc
+
                 tc.main([], propagate_cancel=True)
             elif raw == "5":
                 _run_all_self_tests()
@@ -294,21 +308,35 @@ def main(argv: list[str] | None = None) -> int:
         print(_USAGE)
         return 0
     if cmd in ("console", "c"):
-        return mc.run_console(rest)
+        import _modbus_cli as mcli
+
+        return mcli.run_console(rest)
     if cmd in ("diag", "d"):
-        return mc.run_diag(rest)
+        import _modbus_cli as mcli
+
+        return mcli.run_diag(rest)
     if cmd in ("stress", "s"):
+        import _modbus_cli as mcli
+
         if any(tok in ("-h", "--help") for tok in rest):
-            return mc.run_diag(rest)
-        return mc.run_diag(["--stress", *rest])
+            return mcli.run_diag(rest)
+        return mcli.run_diag(["--stress", *rest])
     if cmd in ("bench", "b"):
+        import _bench_suite as bs
+
         return bs.main(rest)
     if cmd in ("telem", "t"):
+        import _telem_capture as tc
+
         return tc.main(rest)
     if cmd in ("gui", "workbench", "wb", "g"):
         return _run_workbench(rest)
     if cmd in ("probe", "p"):
         return _run_probe(rest)
+    if cmd in ("sim", "simulate"):
+        import _sim_board as sb
+
+        return sb.main(rest)
     if cmd in ("od-check", "od"):
         return _run_od_check(rest)
     if cmd in ("self-test", "selftest"):

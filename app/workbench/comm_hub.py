@@ -40,18 +40,30 @@ class ModbusService:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._drv: bc.ModbusDriver | None = None
+        self._caps: Any = None  # SessionCapabilities | None (由 L1 统一能力解析器注入)
         self.device = ""
         self.baudrate = 115200
         self.slave_id = 1
         self.experiment_active = False
 
+    def apply_capabilities(self, caps: Any) -> None:
+        """注入当前会话统一能力快照，对未声明的固件服务在 L1 出口前置静默拦截。"""
+        with self._lock:
+            self._caps = caps
+
+    def capabilities(self) -> Any:
+        with self._lock:
+            return self._caps
+
     def connect(self, device: str, baudrate: int = 115200, slave_id: int = 1) -> tuple[bool, str]:
         self.disconnect()
         drv = bc.ModbusDriver(device, baudrate, slave_id, timeout_s=0.5)
+        drv.attach_lock(self._lock)
         if not drv.connect(settle_s=0.08):
             return False, f"无法打开 Modbus 串口 {device}"
         with self._lock:
             self._drv = drv
+            self._caps = None
             self.device = device
             self.baudrate = baudrate
             self.slave_id = slave_id
@@ -61,6 +73,7 @@ class ModbusService:
         with self._lock:
             drv = self._drv
             self._drv = None
+            self._caps = None
             self.device = ""
         if drv is not None:
             drv.close()
@@ -80,7 +93,8 @@ class ModbusService:
         with self._lock:
             if self._drv is None:
                 return False, None, "未连接"
-            return self._drv.read_zone0()
+            read_nvm = True if self._caps is None else bool(self._caps.engine.fw_has_nvm)
+            return self._drv.read_zone0(read_nvm_state=read_nvm)
 
     def read_sys_identity(self) -> tuple[bool, bc.SysIdentity | None, str]:
         with self._lock:
@@ -95,18 +109,29 @@ class ModbusService:
         with self._lock:
             if self._drv is None:
                 return False, None, "未连接"
+            if self._caps is not None and not self._caps.engine.fw_has_nvm:
+                return False, 0x02, "当前固件未启用片上 NVM 存盘（纯 RAM 调参模式），未向总线发送存盘指令"
             return self._drv.nvm_save(timeout_s=timeout_s)
 
     def soft_reset(self) -> tuple[bool, int | None, str]:
         with self._lock:
             if self._drv is None:
                 return False, None, "未连接"
+            if self._caps is not None and not self._caps.engine.fw_has_reset:
+                return False, 0x02, "当前固件未启用软件复位服务，未向总线发送复位指令"
             return self._drv.soft_reset()
 
     def abs_mtp_zero(self, zero_val: int) -> tuple[bool, int | None, str]:
         with self._lock:
             if self._drv is None:
                 return False, None, "未连接"
+            if (
+                self._caps is not None
+                and self._caps.identity is not None
+                and self._caps.identity.chan_caps != 0
+                and not self._caps.engine.fw_has_abs_mtp
+            ):
+                return False, 0x02, "当前固件未启用 ABS 磁编码器 MTP 零点固化服务"
             return self._drv.abs_mtp_zero(zero_val)
 
     def read_u32(self, addr: int) -> tuple[bool, int | None, int | None, str]:
@@ -114,6 +139,17 @@ class ModbusService:
             if self._drv is None:
                 return False, None, None, "未连接"
             return self._drv.read_u32(addr)
+
+    def read_u32_batch(
+        self,
+        addrs: list[int],
+        *,
+        max_regs_per_req: int = 120,
+    ) -> dict[int, tuple[bool, int | None, int | None, str]]:
+        with self._lock:
+            if self._drv is None:
+                return {int(a): (False, None, None, "未连接") for a in addrs}
+            return self._drv.read_u32_batch(addrs, max_regs_per_req=max_regs_per_req)
 
     def read_regs(self, addr: int, count: int) -> tuple[bool, list[int] | None, int | None, str]:
         with self._lock:
@@ -143,6 +179,8 @@ class ModbusService:
         with self._lock:
             if self._drv is None:
                 return False, "未连接"
+            if self._caps is not None and not self._caps.engine.fw_has_vector_ctrl:
+                return False, "当前固件未启用转矩/电压矢量模式，未向总线发送矢量指令"
             return self._drv.write_vectors(id_pu, iq_pu, ud_pu, uq_pu)
 
     def emergency_stop(self) -> tuple[bool, str]:
@@ -156,13 +194,17 @@ class ModbusService:
             return False, f"急停异常: {msg1}"
 
     def safe_detach(self) -> None:
-        """退出上位机时的安全脱离序列：停机 + 矢量目标清零 + 关闭高频遥测流。"""
+        """退出上位机时的安全脱离序列：仅下发当前固件已声明能力对应的停机/清零/关波命令。"""
         with self._lock:
             if self._drv is None or self._drv.had_io_error:
                 return
             self._drv.write_u32(mt.REG_RUN_CMD, 0)
-            self._drv.write_vectors(0.0, 0.0, 0.0, 0.0)
-            self._drv.write_u32(mt.REG_TELEM_GROUP, 0)
+            allow_vec = True if self._caps is None else bool(self._caps.engine.fw_has_vector_ctrl)
+            allow_telem = True if self._caps is None else bool(self._caps.engine.fw_has_data_telem)
+            if allow_vec:
+                self._drv.write_vectors(0.0, 0.0, 0.0, 0.0)
+            if allow_telem:
+                self._drv.write_u32(mt.REG_TELEM_GROUP, 0)
 
 
 class ReadOnlyLogService:
@@ -241,7 +283,7 @@ class ReadOnlyLogService:
                 break
             try:
                 waiting = int(getattr(ser, "in_waiting", 0) or 0)
-                chunk = ser.read(max(waiting, 1))
+                chunk = ser.read(max(waiting, 256))
             except Exception as exc:
                 err_msg = str(exc)
                 if self._on_error is not None:

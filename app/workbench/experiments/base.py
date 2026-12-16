@@ -249,17 +249,39 @@ class ExperimentContext:
                 title = f"{label} | {status} | n={n_frames} @ {fs_eff_hz:.0f} Hz (drops={seq_stats['dropped_frames']}, crc={rec['bad_crc_frames']})"
                 tc._save_bin32_plot(png_path, title, schema, cols, events, isr_trans)
         else:
-            jf_rows = [(rt, ph, v[0], v[1], v[2], v[3]) for (rt, ph, v) in rec["jf_rows"] if len(v) >= 4]
-            n_frames = len(jf_rows)
-            assert csv_path is not None
-            tc._save_justfloat_csv(csv_path, schema, jf_rows, fs_eff_hz)
+            jf_mat = rec.get("jf_matrix")
+            rx_ts_jf = np.asarray(rec.get("rx_ts", ()), dtype=np.float64)
+            phases_jf = list(rec.get("phases", ()))
+            if jf_mat is not None and jf_mat.ndim == 2 and jf_mat.shape[1] >= 4:
+                n_frames = int(jf_mat.shape[0])
+            else:
+                n_frames = 0
+                jf_mat = np.empty((0, 4), dtype=np.float32)
+
             t_arr = np.arange(n_frames, dtype=np.float64) / fs_eff_hz
             cols_jf: dict[str, np.ndarray] = {"t_foc_s": t_arr}
-            phases_jf = [r[1] for r in jf_rows]
-            rx_ts_jf = np.array([r[0] for r in jf_rows], dtype=np.float64)
             for ci, fspec in enumerate(schema.fields[:4]):
-                raw_arr = np.array([r[2 + ci] for r in jf_rows], dtype=np.float64)
-                cols_jf[fspec.col_name] = fspec.convert_array(raw_arr)
+                cols_jf[fspec.col_name] = fspec.convert_array(jf_mat[:, ci].astype(np.float64))
+
+            jf_rows: list[tuple[float, str, float, float, float, float]] = []
+            if (csv_path is not None or png_path is not None) and n_frames > 0:
+                if len(rx_ts_jf) < n_frames:
+                    rx_ts_jf = np.resize(rx_ts_jf, n_frames)
+                if len(phases_jf) < n_frames:
+                    phases_jf.extend([""] * (n_frames - len(phases_jf)))
+                jf_rows = [
+                    (
+                        float(rx_ts_jf[i]),
+                        phases_jf[i],
+                        float(jf_mat[i, 0]),
+                        float(jf_mat[i, 1]),
+                        float(jf_mat[i, 2]),
+                        float(jf_mat[i, 3]),
+                    )
+                    for i in range(n_frames)
+                ]
+            assert csv_path is not None
+            tc._save_justfloat_csv(csv_path, schema, jf_rows, fs_eff_hz)
             for ev in events:
                 if 0 <= ev.sample_idx < n_frames:
                     ev.t_foc_s = round(float(t_arr[ev.sample_idx]), 6)
@@ -267,8 +289,8 @@ class ExperimentContext:
                 metrics = analyzer(cols_jf, phases_jf, events)
             if n_frames > 0:
                 save_d: dict[str, Any] = dict(cols_jf)
-                save_d["rx_t_s"] = rx_ts_jf
-                save_d["phase"] = np.asarray(phases_jf, dtype="<U32")
+                save_d["rx_t_s"] = rx_ts_jf[:n_frames]
+                save_d["phase"] = np.asarray(phases_jf[:n_frames], dtype="<U32")
                 np.savez_compressed(npz_path, **save_d)
             else:
                 npz_path = None

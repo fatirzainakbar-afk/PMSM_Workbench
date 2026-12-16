@@ -60,6 +60,7 @@ class ScopeWidget(QWidget):
         super().__init__(parent)
         self._engine = engine
         self._link_mask = LINK_NONE
+        self._fw_has_data_telem = True
         self._board_has_bin32 = True
         self._board_has_jf4 = True
         self._board_foc_hz = 20000
@@ -88,17 +89,25 @@ class ScopeWidget(QWidget):
         self._last_fft_ts = 0.0
         self._last_badge_ts = 0.0
         self._last_badge_key: tuple[str, bool, str, bool] | None = None
+        self._fps_val = 60
+        self._hanning_cache: dict[int, tuple[np.ndarray, float]] = {}
 
         t = current_theme()
         pg.setConfigOptions(antialias=False, background=t.plot_bg, foreground=t.plot_fg)
-        self._build_ui()
-        self.apply_theme(t)
+
+        self._fft_debounce = QTimer(self)
+        self._fft_debounce.setSingleShot(True)
+        self._fft_debounce.setInterval(60)
+        self._fft_debounce.timeout.connect(self._update_fft)
 
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(16)  # 默认 60 Hz 流畅重绘（支持 30 / 60 / 120 Hz 切换）
         self._timer.timeout.connect(self._on_tick)
-        self._timer.start()
+
+        self._build_ui()
+        self.apply_theme(t)
+        self._sync_timer_state()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -107,9 +116,10 @@ class ScopeWidget(QWidget):
 
         # --- 顶部工具条 ---
         bar = QHBoxLayout()
-        bar.setSpacing(4)
+        bar.setSpacing(6)
 
-        bar.addWidget(QLabel("遥测源:"))
+        self._lbl_telem_src = QLabel("遥测源:")
+        bar.addWidget(self._lbl_telem_src)
         self.cb_group = DeviceBoundCombo()
         self._rebuild_group_items()
         self.cb_group.sync_confirmed(("off", 0), force=True)
@@ -120,14 +130,16 @@ class ScopeWidget(QWidget):
         self.cb_group.set_commit_handler(self._on_group_commit)
         bar.addWidget(self.cb_group)
 
-        bar.addWidget(QLabel("分频:"))
+        self._lbl_telem_div = QLabel("分频:")
+        bar.addWidget(self._lbl_telem_div)
         self.cb_div = DeviceBoundCombo()
         for d, lbl in ((1, "1 (20kHz)"), (2, "2 (10kHz)"), (4, "4 (5kHz)"), (10, "10 (2kHz)"), (20, "20 (1kHz)")):
             self.cb_div.addItem(lbl, d)
         self.cb_div.sync_confirmed(1, force=True)
         self.cb_div.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.cb_div.setMinimumContentsLength(8)
-        self.cb_div.setMinimumWidth(86)
+        self.cb_div.setMinimumContentsLength(9)
+        self.cb_div.setMinimumWidth(98)
+        self.cb_div.view().setMinimumWidth(132)
         self.cb_div.set_commit_handler(self._on_div_commit)
         bar.addWidget(self.cb_div)
 
@@ -147,7 +159,8 @@ class ScopeWidget(QWidget):
         self.cb_win.currentIndexChanged.connect(self._mark_plot_dirty)
         bar.addWidget(self.cb_win)
 
-        bar.addWidget(QLabel("刷新:"))
+        self._lbl_fps = QLabel("刷新:")
+        bar.addWidget(self._lbl_fps)
         self.cb_fps = QComboBox()
         for fps, interval_ms, lbl in ((30, 33, "30 Hz"), (60, 16, "60 Hz"), (120, 8, "120 Hz")):
             self.cb_fps.addItem(lbl, (fps, interval_ms))
@@ -300,6 +313,7 @@ class ScopeWidget(QWidget):
         root.addWidget(splitter, 1)
         self._update_cursor_availability()
         self.set_link_state(LINK_NONE)
+        self.plot_main.enableAutoRange(axis="y", enable=self.chk_autoy.isChecked())
 
     @staticmethod
     def _vsep() -> QFrame:
@@ -430,6 +444,62 @@ class ScopeWidget(QWidget):
 
     def stop_timer(self) -> None:
         self._timer.stop()
+        self._fft_debounce.stop()
+
+    def _sync_timer_state(self) -> None:
+        """按页签可见性、实时流连接态与暂停态按需启停重绘定时器（空闲/切页零唤醒，配合 macOS App Nap）。"""
+        has_data = bool(self._link_mask & LINK_DATA) or self._engine.is_connected()
+        want_run = (
+            self.isVisible()
+            and (not self._offline_mode)
+            and (not self._paused)
+            and has_data
+            and (self._engine.protocol != "off")
+        )
+        if want_run:
+            want_type = Qt.TimerType.CoarseTimer if self._fps_val <= 30 else Qt.TimerType.PreciseTimer
+            if self._timer.timerType() != want_type:
+                self._timer.setTimerType(want_type)
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            if self._timer.isActive():
+                self._timer.stop()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_timer_state()
+        if not self._offline_mode:
+            self._update_mode_badge(force=True)
+            if not self._paused and (bool(self._link_mask & LINK_DATA) or self._engine.is_connected()):
+                self._plot_dirty = True
+                QTimer.singleShot(0, lambda: self._on_tick(force=True))
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        self._sync_timer_state()
+
+    def _update_mode_badge(self, stats: Any = None, *, force: bool = False, now: float | None = None) -> None:
+        if self._offline_mode:
+            return
+        if stats is None:
+            stats = self._engine.get_stats()
+        if now is None:
+            now = time.monotonic()
+        badge_key = (stats.protocol, stats.connected, stats.schema_code, stats.recording)
+        if force or badge_key != self._last_badge_key or (now - self._last_badge_ts) >= 0.20:
+            self._last_badge_ts = now
+            t = current_theme()
+            if stats.protocol == "off":
+                self.lbl_mode_badge.setText("板卡遥测已关闭 (0x0106=0)")
+            elif not stats.connected:
+                self.lbl_mode_badge.setText(f"未连接 DATA | {stats.schema_code}")
+            else:
+                rec_tag = f" | ● 录波中 ({stats.recorded_frames})" if stats.recording else ""
+                self.lbl_mode_badge.setText(f"实时流 | {stats.schema_code} ({stats.eff_hz:.0f} Hz){rec_tag}")
+            if badge_key != self._last_badge_key:
+                self._last_badge_key = badge_key
+                self._refresh_mode_badge_style(t)
 
     def is_offline_mode(self) -> bool:
         return self._offline_mode
@@ -441,7 +511,9 @@ class ScopeWidget(QWidget):
     def _set_offline_mode(self, active: bool) -> None:
         prev = self._offline_mode
         self._offline_mode = bool(active)
+        self._sync_telem_bar_state()
         self._sync_return_live_btn()
+        self._sync_timer_state()
         if prev != self._offline_mode:
             self.sig_offline_changed.emit(self._offline_mode)
 
@@ -499,8 +571,13 @@ class ScopeWidget(QWidget):
             for i in range(self.cb_div.count()):
                 d = int(self.cb_div.itemData(i))
                 hz = self._board_foc_hz / max(1, d)
-                lbl = f"{d} ({hz / 1000.0:.1f}kHz)" if (hz % 1000.0) else f"{d} ({int(hz // 1000)}kHz)"
-                self.cb_div.setItemText(i, lbl)
+                if hz < 1000.0:
+                    hz_s = f"{int(round(hz))}Hz" if abs(hz - round(hz)) < 1e-6 else f"{hz:.1f}Hz"
+                elif abs(hz % 1000.0) < 1e-6:
+                    hz_s = f"{int(round(hz // 1000))}kHz"
+                else:
+                    hz_s = f"{hz / 1000.0:g}kHz"
+                self.cb_div.setItemText(i, f"{d} ({hz_s})")
         self.set_link_state(self._link_mask)
         self._refresh_preset_items()
 
@@ -533,26 +610,59 @@ class ScopeWidget(QWidget):
         self.cb_preset.setCurrentIndex(0)
         self.cb_preset.blockSignals(False)
 
-    def set_link_state(self, link_mask: int) -> None:
-        """按通信通道位掩码门控遥测源、分频与重发按钮。"""
-        self._link_mask = int(link_mask)
-        has_cmd = bool(link_mask & LINK_CMD)
+    def apply_capabilities(self, caps: Any) -> None:
+        """按统一 SessionCapabilities 裁剪示波器遥测源与分频工具条（无 DATA_TELEM 能力时彻底隐出）。"""
+        ui = caps.ui
+        self._fw_has_data_telem = bool(caps.engine.fw_has_data_telem)
+        self.set_board_caps(
+            foc_freq_hz=ui.foc_freq_hz,
+            has_bin32=ui.has_bin32,
+            has_jf4=ui.has_jf4,
+            sensor_type=ui.sensor_type,
+            has_adrc=ui.has_adrc,
+        )
 
-        self.cb_group.setEnabled(has_cmd)
-        if has_cmd:
+    def _sync_telem_bar_state(self) -> None:
+        """依据固件 DATA_TELEM 能力、实时/离线复盘状态与 CMD 连接态同步示波器顶栏控件显隐与启停。"""
+        has_data = bool(self._link_mask & LINK_DATA)
+        show_telem = bool(self._fw_has_data_telem) and (not self._offline_mode or has_data)
+        for w in (
+            self._lbl_telem_src,
+            self.cb_group,
+            self._lbl_telem_div,
+            self.cb_div,
+            self.btn_apply_telem,
+            self._vsep_line,
+        ):
+            w.setVisible(show_telem)
+
+        show_live_ctl = not self._offline_mode
+        for w in (self._lbl_fps, self.cb_fps, self.btn_pause):
+            w.setVisible(show_live_ctl)
+
+        can_cmd = bool(self._link_mask & LINK_CMD) and show_telem
+        self.cb_group.setEnabled(can_cmd)
+        if can_cmd:
             self.cb_group.setToolTip(
                 "与板卡 0x0106 实时同步；仅列出当前固件支持的遥测源，选中经 CMD 下发收到 ACK 后生效"
             )
         else:
             self.cb_group.setToolTip("需先连接 CMD (Modbus) 串口；如需零握手通用 JustFloat/CSV 波形请切至「串口终端」页")
 
-        self.cb_div.setEnabled(has_cmd)
-        self.cb_div.setToolTip("选中经 CMD 下发 0x011C，收到固件 ACK 后生效" if has_cmd else "需先连接 CMD (Modbus) 串口")
-        self.btn_apply_telem.setEnabled(has_cmd)
+        self.cb_div.setEnabled(can_cmd)
+        self.cb_div.setToolTip("选中经 CMD 下发 0x011C，收到固件 ACK 后生效" if can_cmd else "需先连接 CMD (Modbus) 串口")
+        self.btn_apply_telem.setEnabled(can_cmd)
         self.btn_apply_telem.setToolTip(
-            "手动重发当前遥测组 (0x0106) 与分频 (0x011C) 到板卡（如板卡复位后）" if has_cmd else "需先连接 CMD (Modbus) 串口"
+            "手动重发当前遥测组 (0x0106) 与分频 (0x011C) 到板卡（如板卡复位后）" if can_cmd else "需先连接 CMD (Modbus) 串口"
         )
+
+    def set_link_state(self, link_mask: int) -> None:
+        """按通信通道位掩码门控遥测源、分频与重发按钮。"""
+        self._link_mask = int(link_mask)
+        self._sync_telem_bar_state()
         self._sync_return_live_btn()
+        self._sync_timer_state()
+        self._update_mode_badge(force=True)
 
     def sync_telem_ui(self, group_id: int = -1, div: int = -1) -> None:
         """幂等同步板卡 0x0106/0x011C 到示波器下拉框与本地解码引擎（值未变时不清空环形缓冲）。"""
@@ -581,6 +691,8 @@ class ScopeWidget(QWidget):
             self.cb_div.sync_confirmed(div)
             if self._engine.div != div:
                 self._engine.configure_stream(div=div, clear_ring=False)
+        self._sync_timer_state()
+        self._update_mode_badge(force=True)
 
     def _on_viewbox_state_changed(self, vb: Any) -> None:
         """实时模式下若用户手动拖拽/缩放 Y 轴导致 ViewBox 关闭自动 Y，同步取消勾选框避免状态失真。"""
@@ -756,6 +868,12 @@ class ScopeWidget(QWidget):
             self._update_cursor_availability()
 
         self._on_tick(force=True)
+        self._syncing_autoy = True
+        try:
+            self.plot_main.enableAutoRange(axis="y", enable=self.chk_autoy.isChecked())
+        finally:
+            self._syncing_autoy = False
+        self._sync_timer_state()
         if want_cursors:
             self.chk_cursors.setChecked(True)
 
@@ -766,6 +884,11 @@ class ScopeWidget(QWidget):
         self.btn_pause.setEnabled(True)
         self._set_offline_mode(False)
         self._update_cursor_availability()
+        self._syncing_autoy = True
+        try:
+            self.plot_main.enableAutoRange(axis="y", enable=self.chk_autoy.isChecked())
+        finally:
+            self._syncing_autoy = False
 
     def _mark_plot_dirty(self, *_args: Any) -> None:
         self._plot_dirty = True
@@ -774,14 +897,16 @@ class ScopeWidget(QWidget):
         data = self.cb_fps.currentData()
         if not data:
             return
-        _fps, interval_ms = data
+        fps, interval_ms = data
+        self._fps_val = int(fps)
         self._timer.setInterval(max(4, int(interval_ms)))
+        self._sync_timer_state()
         self._plot_dirty = True
 
     def _on_group_commit(self, proposed_data: Any, _text: str) -> bool:
         _proto, gid = proposed_data
         cur_div = int(self.cb_div.confirmed_data() or self.cb_div.currentData() or 1)
-        if not (self._link_mask & LINK_CMD) or self._telem_commit_fn is None:
+        if not self._fw_has_data_telem or not (self._link_mask & LINK_CMD) or self._telem_commit_fn is None:
             return False
         ok = bool(self._telem_commit_fn(int(gid), cur_div, True, gid > 0))
         if not ok:
@@ -794,11 +919,13 @@ class ScopeWidget(QWidget):
             self._engine.configure_stream(schema_id=int(gid), div=cur_div, clear_ring=True)
         self._last_drawn_frames = -1
         self._plot_dirty = True
+        self._sync_timer_state()
+        self._update_mode_badge(force=True)
         return True
 
     def _on_div_commit(self, proposed_data: Any, _text: str) -> bool:
         new_div = int(proposed_data)
-        if not (self._link_mask & LINK_CMD) or self._telem_commit_fn is None:
+        if not self._fw_has_data_telem or not (self._link_mask & LINK_CMD) or self._telem_commit_fn is None:
             return False
         cur_group = self.cb_group.confirmed_data() or self.cb_group.currentData()
         cur_gid = int(cur_group[1]) if cur_group is not None else 0
@@ -810,7 +937,7 @@ class ScopeWidget(QWidget):
         return True
 
     def _on_resend_telem(self) -> None:
-        if not (self._link_mask & LINK_CMD) or self._telem_commit_fn is None:
+        if not self._fw_has_data_telem or not (self._link_mask & LINK_CMD) or self._telem_commit_fn is None:
             return
         cur_group = self.cb_group.confirmed_data() or self.cb_group.currentData()
         cur_div = int(self.cb_div.confirmed_data() or self.cb_div.currentData() or 1)
@@ -827,13 +954,36 @@ class ScopeWidget(QWidget):
                 self._engine.configure_stream(schema_id=int(gid), div=cur_div, clear_ring=True)
             self._last_drawn_frames = -1
             self._plot_dirty = True
+            self._sync_timer_state()
+            self._update_mode_badge(force=True)
 
     def _on_pause_toggled(self, checked: bool) -> None:
         self._paused = checked
         self.btn_pause.setText("继续" if checked else "暂停")
         self._update_cursor_availability()
-        if not checked:
+        if checked and not self._offline_mode and self._engine.protocol != "off":
+            # 暂停瞬间取一帧全分辨率窗口快照，确保放大、双光标与 FFT 均为 100% 无损原始采样点
+            win_s = float(self.cb_win.currentData())
+            t_full, d_full = self._engine.ring.snapshot(
+                window_s=(win_s if win_s > 0.0 else None),
+                selected=list(self._col_names),
+            )
+            if len(t_full) > 0:
+                self._last_t = t_full
+                self._last_y = d_full
+                for name, chk in self._checks.items():
+                    if chk.isChecked() and name in d_full and name in self._curves:
+                        self._curves[name].setData(t_full, d_full[name])
+                if self.fft_panel.isVisible():
+                    self._update_fft()
+        elif not checked:
+            self._syncing_autoy = True
+            try:
+                self.plot_main.enableAutoRange(axis="y", enable=self.chk_autoy.isChecked() and not self._offline_mode)
+            finally:
+                self._syncing_autoy = False
             self._plot_dirty = True
+        self._sync_timer_state()
 
     def _on_clear(self) -> None:
         if self._offline_mode and self._live_saved_state is not None:
@@ -850,6 +1000,8 @@ class ScopeWidget(QWidget):
         self._clear_plot_display()
         self._last_drawn_frames = -1
         self._plot_dirty = True
+        self._sync_timer_state()
+        self._update_mode_badge(force=True)
 
     def _on_toggle_cursors(self, checked: bool) -> None:
         can_use = self._offline_mode or self._paused
@@ -948,7 +1100,15 @@ class ScopeWidget(QWidget):
             self.load_npz_file(fn)
 
     def _on_export_snapshot(self) -> None:
-        if len(self._last_t) == 0:
+        if not self._offline_mode and not self._paused:
+            win_s = float(self.cb_win.currentData())
+            exp_t, exp_y = self._engine.ring.snapshot(
+                window_s=(win_s if win_s > 0.0 else None),
+                selected=list(self._col_names),
+            )
+        else:
+            exp_t, exp_y = self._last_t, self._last_y
+        if len(exp_t) == 0:
             return
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         default_dir = ap.measurements_dir()
@@ -965,15 +1125,15 @@ class ScopeWidget(QWidget):
         if p.suffix.lower() == ".csv":
             import csv
 
-            keys = list(self._last_y.keys())
+            keys = list(exp_y.keys())
             with p.open("w", newline="", encoding="utf-8") as fp:
                 w = csv.writer(fp)
                 w.writerow(["t_foc_s", *keys])
-                for i in range(len(self._last_t)):
-                    w.writerow([f"{self._last_t[i]:.6f}", *[f"{self._last_y[k][i]:.6f}" for k in keys]])
+                for i in range(len(exp_t)):
+                    w.writerow([f"{exp_t[i]:.6f}", *[f"{exp_y[k][i]:.6f}" for k in keys]])
         else:
-            save_d: dict[str, Any] = {"t_foc_s": self._last_t}
-            save_d.update(self._last_y)
+            save_d: dict[str, Any] = {"t_foc_s": exp_t}
+            save_d.update(exp_y)
             np.savez_compressed(p, **save_d)
 
     def _update_cursor_readout(self) -> None:
@@ -994,19 +1154,29 @@ class ScopeWidget(QWidget):
                 shown += 1
         self.lbl_cursor_info.setText("\n".join(lines))
         if self.fft_panel.isVisible():
-            self._update_fft()
+            self._fft_debounce.start()
 
-    def _update_fft(self) -> None:
-        if not self.fft_panel.isVisible() or len(self._last_t) < 64:
+    def _update_fft(
+        self,
+        *,
+        t_override: np.ndarray | None = None,
+        y_override: np.ndarray | None = None,
+    ) -> None:
+        t = self._last_t if t_override is None else t_override
+        if not self.fft_panel.isVisible() or len(t) < 64:
             return
-        ch = self.cb_fft_ch.currentText()
-        if ch not in self._last_y:
-            return
-        y = self._last_y[ch]
-        t = self._last_t
+        if y_override is not None:
+            y = y_override
+        else:
+            ch = self.cb_fft_ch.currentText()
+            if ch not in self._last_y:
+                return
+            y = self._last_y[ch]
         if len(y) < 64:
             return
-        dt = float(np.median(np.diff(t)))
+        # 仅取前 512 点估计步长，避免 200k 点全量 np.median(np.diff(t)) 的排序开销
+        dt_n = min(len(t), 512)
+        dt = float(np.median(np.diff(t[:dt_n])))
         if dt <= 0.0:
             return
         # 若开启双光标，对光标区间做精准 FFT；否则对整个当前视窗做 FFT
@@ -1016,14 +1186,28 @@ class ScopeWidget(QWidget):
             i1 = int(np.searchsorted(t, hi))
             if i1 - i0 >= 64:
                 y = y[i0:i1]
-        y0 = y - np.mean(y)
-        win = np.hanning(len(y0))
-        spec = np.abs(np.fft.rfft(y0 * win)) * (2.0 / np.sum(win))
-        freqs = np.fft.rfftfreq(len(y0), d=dt)
+        # 截断至不超过 65536 的最大 2^k 长度，强制命中 Radix-2 FFT 快速路径并复用 Hanning 窗
+        n_raw = min(len(y), 65536)
+        n_fft = 1 << (n_raw.bit_length() - 1)
+        if n_fft < 64:
+            return
+        y_seg = np.asarray(y[-n_fft:], dtype=np.float64)
+        y0 = y_seg - float(np.mean(y_seg))
+        cached = self._hanning_cache.get(n_fft)
+        if cached is None:
+            win = np.hanning(n_fft)
+            norm = float(2.0 / np.sum(win))
+            if len(self._hanning_cache) >= 16:
+                self._hanning_cache.clear()
+            self._hanning_cache[n_fft] = (win, norm)
+        else:
+            win, norm = cached
+        spec = np.abs(np.fft.rfft(y0 * win)) * norm
+        freqs = np.fft.rfftfreq(n_fft, d=dt)
         self.fft_curve.setData(freqs, spec)
         if len(spec) > 2:
             pk = int(np.argmax(spec[1:])) + 1
-            self.lbl_fft_peak.setText(f"主峰: {freqs[pk]:.2f} Hz  幅值={spec[pk]:.5f}  (N={len(y0)}, fs={1.0 / dt:.0f} Hz)")
+            self.lbl_fft_peak.setText(f"主峰: {freqs[pk]:.2f} Hz  幅值={spec[pk]:.5f}  (N={n_fft}, fs={1.0 / dt:.0f} Hz)")
 
     def _on_tick(self, force: bool = False) -> None:
         if self._offline_mode:
@@ -1058,20 +1242,7 @@ class ScopeWidget(QWidget):
 
         now = time.monotonic()
         stats = self._engine.get_stats()
-        badge_key = (stats.protocol, stats.connected, stats.schema_code, stats.recording)
-        if force or badge_key != self._last_badge_key or (now - self._last_badge_ts) >= 0.20:
-            self._last_badge_ts = now
-            t = current_theme()
-            if stats.protocol == "off":
-                self.lbl_mode_badge.setText("板卡遥测已关闭 (0x0106=0)")
-            elif not stats.connected:
-                self.lbl_mode_badge.setText(f"未连接 DATA | {stats.schema_code}")
-            else:
-                rec_tag = f" | ● 录波中 ({stats.recorded_frames})" if stats.recording else ""
-                self.lbl_mode_badge.setText(f"实时流 | {stats.schema_code} ({stats.eff_hz:.0f} Hz){rec_tag}")
-            if badge_key != self._last_badge_key:
-                self._last_badge_key = badge_key
-                self._refresh_mode_badge_style(t)
+        self._update_mode_badge(stats, force=force, now=now)
 
         if stats.protocol == "off":
             return
@@ -1088,13 +1259,16 @@ class ScopeWidget(QWidget):
 
         win_s = float(self.cb_win.currentData())
         sel = [n for n, chk in self._checks.items() if chk.isChecked()]
-        fetch_cols = list(sel)
         fft_due = self.fft_panel.isVisible() and (need_force_aux or (now - self._last_fft_ts) >= 0.08)
         fft_ch = self.cb_fft_ch.currentText()
-        if fft_due and fft_ch and fft_ch not in fetch_cols:
-            fetch_cols.append(fft_ch)
 
-        t_arr, data_map = self._engine.ring.snapshot(window_s=(win_s if win_s > 0.0 else None), selected=fetch_cols)
+        # 实时滚动采用 min/max 峰值包络抽稀（单帧 ≤4000 点，单点毛刺 100% 保留，渲染提速 5x+）
+        max_pts = max(2000, min(6000, int(max(self.plot_main.width(), 800) * 2.5)))
+        t_arr, data_map = self._engine.ring.snapshot_decimated(
+            window_s=(win_s if win_s > 0.0 else None),
+            selected=sel,
+            max_points=max_pts,
+        )
         self._last_t = t_arr
         self._last_y = data_map
 
@@ -1112,7 +1286,6 @@ class ScopeWidget(QWidget):
                     self._curves[name].setData(t_arr, data_map[name])
             self._syncing_autoy = True
             try:
-                self.plot_main.enableAutoRange(axis="y", enable=self.chk_autoy.isChecked())
                 if win_s > 0.0:
                     self.plot_main.setXRange(float(t_arr[-1]) - win_s, float(t_arr[-1]), padding=0.01)
                 else:
@@ -1122,6 +1295,11 @@ class ScopeWidget(QWidget):
 
             if self.chk_cursors.isChecked():
                 self._update_cursor_readout()
-            if fft_due:
+            if fft_due and fft_ch:
                 self._last_fft_ts = now
-                self._update_fft()
+                t_fft, d_fft = self._engine.ring.snapshot(
+                    window_s=(win_s if win_s > 0.0 else None),
+                    selected=[fft_ch],
+                )
+                if len(t_fft) >= 64 and fft_ch in d_fft:
+                    self._update_fft(t_override=t_fft, y_override=d_fft[fft_ch])
