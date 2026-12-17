@@ -163,7 +163,10 @@ class _SafeExitWorker(QThread):
                     pct,
                     f"3/{total_steps} 等待停稳：STATE={st_name}, Spd={sample.spd_pu:+.3f} PU, QUIESCENT={sample.quiescent}",
                 )
-                if sample.quiescent == 1 and sample.state in (3, 4, 7):  # IDLE / READY / FAULT
+                if sample.state == 7:  # FAULT 态固件已硬关断 PWM 且 QUIESCENT 恒为 0，直接结束等待并保留故障锁存
+                    reason = "fault"
+                    break
+                if sample.quiescent == 1 and sample.state in (3, 4):  # IDLE / READY
                     reason = "quiescent"
                     break
             if elapsed >= max_wait_s:
@@ -178,7 +181,7 @@ class _SafeExitWorker(QThread):
                 self.sig_step.emit(88, f"{step_idx}/{total_steps} 正在关闭高频遥测流 (TELEM_GROUP=0)...")
                 self._modbus.write_u32(mt.REG_TELEM_GROUP, 0)
 
-            if allow_reset:
+            if allow_reset and reason != "fault":
                 step_idx += 1
                 self.sig_step.emit(92, f"{step_idx}/{total_steps} 正在执行安全软复位并等待板卡回到 READY...")
                 ok_rst, _, _ = self._modbus.soft_reset()
@@ -187,14 +190,21 @@ class _SafeExitWorker(QThread):
                     rst_deadline = time.monotonic() + 2.5
                     while time.monotonic() < rst_deadline:
                         ok_r, s_r, _ = self._modbus.read_zone0()
-                        if ok_r and s_r is not None and s_r.state == 4 and s_r.quiescent == 1:
-                            reason = "reset_ready"
-                            break
+                        if ok_r and s_r is not None:
+                            if s_r.state == 4 and s_r.quiescent == 1:
+                                reason = "reset_ready"
+                                break
+                            if s_r.state == 7:
+                                reason = "fault"
+                                break
                         if not self._modbus.is_connected():
                             break
                         time.sleep(0.08)
 
-        self.sig_step.emit(100, "系统已进入安全待机状态，正在退出上位机...")
+        if reason == "fault":
+            self.sig_step.emit(100, "驱动器处于 FAULT 态（PWM 已关断），已关闭遥测并退出上位机...")
+        else:
+            self.sig_step.emit(100, "系统已进入安全待机状态，正在退出上位机...")
         self.sig_done.emit(reason)
 
 
@@ -1374,9 +1384,12 @@ class MainWindow(QMainWindow):
             return False
         if self.studio_tab.is_running() or self.bench_tab.is_running():
             return True
+        if self._last_state == 7:
+            # FAULT 态下固件已硬关断 PWM 且 QUIESCENT 恒为 0，直接经 safe_detach 快速退出并保留故障现场
+            return False
         if self._last_quiescent == 0:
             return True
-        if self._last_state is not None and self._last_state not in (0, 3, 4, 7):
+        if self._last_state is not None and self._last_state not in (0, 3, 4):
             return True
         return False
 
