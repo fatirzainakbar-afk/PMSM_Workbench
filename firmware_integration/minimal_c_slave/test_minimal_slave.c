@@ -158,7 +158,7 @@ int main(void)
         .CoreVer      = PMSM_WB_VER_PACK(1U, 0U, 0U),
         .Uid32        = 0x12345678UL,
         .ChanCaps     = PMSM_WB_CHAN_CMD_MODBUS | PMSM_WB_CHAN_DATA_TELEM |
-                        PMSM_WB_CHAN_LOG_UART | PMSM_WB_CHAN_SYS_NVM |
+                        PMSM_WB_CHAN_LOG_STREAM | PMSM_WB_CHAN_SYS_NVM |
                         PMSM_WB_CHAN_SYS_RESET | PMSM_WB_CHAN_TELEM_JF4,
         .MotorCaps    = PMSM_WB_CAP_HW_PHASE_CUR | PMSM_WB_CAP_HW_TEMP |
                         PMSM_WB_CAP_FBK_ANGLE | PMSM_WB_CAP_MODE_IDLE |

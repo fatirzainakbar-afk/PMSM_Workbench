@@ -397,7 +397,7 @@ class BenchWidget(QWidget):
         llay.setContentsMargins(0, 0, 0, 0)
         llay.setSpacing(4)
         lbar = QHBoxLayout()
-        lbar.addWidget(QLabel("实时执行日志（复用 _bench_suite.py）"))
+        lbar.addWidget(QLabel("实时执行日志"))
         lbar.addStretch(1)
         self.btn_clear_log = QPushButton("清空日志")
         self.btn_clear_log.clicked.connect(self._on_clear_log)
@@ -419,7 +419,7 @@ class BenchWidget(QWidget):
         mlay.setContentsMargins(8, 6, 8, 6)
         mlay.setSpacing(6)
         mbar = QHBoxLayout()
-        self.lbl_macro_title = QLabel("标定结果 C 宏 (Config/motor_preset_profile_a.h)")
+        self.lbl_macro_title = QLabel("标定结果 C 宏")
         mbar.addWidget(self.lbl_macro_title, 1)
         self.btn_copy_macros = QPushButton("复制 C 宏")
         self.btn_copy_macros.clicked.connect(self._on_copy_macros)
@@ -570,6 +570,14 @@ class BenchWidget(QWidget):
                         print(f"[FAIL] 入口快照失败: {msg_snap}")
                         summary_msg = f"入口快照失败: {msg_snap}"
                     else:
+                        if (
+                            runner.snap is not None
+                            and runner.snap.telem_group is not None
+                            and runner.snap.telem_group > 0
+                        ):
+                            ok_t0, _, _ = drv.write_u32(mt.REG_TELEM_GROUP, 0)
+                            if ok_t0:
+                                print("[门禁] 验收期间已自动暂停板卡高速遥测 (0x0106=0)，结束后自动恢复。")
                         runner.print_identity_card()
                         try:
                             runner.run_groups(groups)

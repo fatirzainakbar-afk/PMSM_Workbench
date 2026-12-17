@@ -140,7 +140,7 @@ SYS_PROTO_VER_MIN      = 0x00010000  # 自描述协议契约 v1.0.0 起步
 # 物理通道与维护服务位掩码 (KIT_OD_CHAN_CAP_*)
 CHAN_CAP_CMD_MODBUS  = 1 << 0
 CHAN_CAP_DATA_TELEM  = 1 << 1
-CHAN_CAP_LOG_UART    = 1 << 2
+CHAN_CAP_LOG_STREAM  = 1 << 2
 CHAN_CAP_SYS_NVM     = 1 << 3
 CHAN_CAP_SYS_RESET   = 1 << 4
 CHAN_CAP_SYS_ABS_MTP = 1 << 5
@@ -150,7 +150,7 @@ CHAN_CAP_TELEM_JF4   = 1 << 7
 CHAN_CAP_BIT_NAMES: dict[int, str] = {
     0: "CMD_MODBUS",
     1: "DATA_TELEM",
-    2: "LOG_UART",
+    2: "LOG_STREAM",
     3: "SYS_NVM",
     4: "SYS_RESET",
     5: "SYS_ABS_MTP",

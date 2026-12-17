@@ -681,7 +681,7 @@ class ScopeWidget(QWidget):
                     self._last_drawn_frames = -1
                     self._plot_dirty = True
             else:
-                if self._engine.protocol == "off" or self._engine.schema_id != group_id:
+                if self._engine.protocol == "off" or self._engine.schema_id != group_id or getattr(self._engine, "_reconfig_active", False):
                     self._engine.configure_stream(schema_id=group_id, clear_ring=True)
                     self._last_drawn_frames = -1
                     self._plot_dirty = True
@@ -908,6 +908,8 @@ class ScopeWidget(QWidget):
         cur_div = int(self.cb_div.confirmed_data() or self.cb_div.currentData() or 1)
         if not self._fw_has_data_telem or not (self._link_mask & LINK_CMD) or self._telem_commit_fn is None:
             return False
+        if gid > 0:
+            self._engine.ensure_dtr()
         self._engine.begin_reconfig()
         try:
             ok = bool(self._telem_commit_fn(int(gid), cur_div, True, gid > 0))
@@ -957,6 +959,8 @@ class ScopeWidget(QWidget):
         if cur_group is None:
             return
         _proto, gid = cur_group
+        if gid > 0:
+            self._engine.ensure_dtr()
         self._engine.begin_reconfig()
         try:
             ok = bool(self._telem_commit_fn(int(gid), cur_div, True, gid > 0))

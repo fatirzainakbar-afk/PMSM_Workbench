@@ -302,7 +302,7 @@ class BenchRunnerBase:
                 f"  │  字典契约    (0xFE22) : Hash={self.sys_ident.od_schema_hash_hex}  "
                 f"[{self.od_profile.source_path.name if (self.od_profile and self.od_profile.source_path) else '未匹配外部JSON'}]"
             )
-        print(f"  │  V3 能力掩码 (0xFE0C) : 0x{self.snap.caps:08X}")
+        print(f"  │  内核能力掩码 (0xFE0C) : 0x{self.snap.caps:08X}")
         print(f"  │  固件传感    (0xFE0E) : {s_name} ({self.snap.sensor_type})  [掩码 0x{self.snap.sensor_cap_mask:02X}]")
         if self.snap.sensor_type == mt.SENSOR_HALL and mt.REG_HALL_CW_SEQ in self.orig_sensor_regs and (d_hall is None or d_hall.role == "hall_cw_seq"):
             print(f"  │  HALL_CW_SEQ (0x021A) : {mt.format_hall_seq(self.orig_sensor_regs[mt.REG_HALL_CW_SEQ])}")
@@ -927,7 +927,7 @@ class BenchRunnerBase:
             return
         macro_lines: list[str] = []
         print("\n" + "=" * 78)
-        print("  传感器标定宏汇总 (Config/motor_preset_profile_a.h)")
+        print("  传感器标定宏汇总")
         print("-" * 78)
         if mt.REG_HALL_CW_SEQ in self.calibrated_regs:
             seq = mt.unpack_hall_seq(self.calibrated_regs[mt.REG_HALL_CW_SEQ])

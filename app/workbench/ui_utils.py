@@ -613,8 +613,9 @@ def diagnose_write_rejection(
         if addr == mt.REG_CTRL_MODE:
             return (
                 f"切换控制模式 ({reg_label}) 未生效 (异常 0x06 当前状态拒绝)。\n\n"
-                f"原因：电机当前处于 {st_name} 运行/过渡态，固件禁止在线切换控制模式。\n"
-                f"处理：请先点击「■ 停机」待进入 READY 态后再切换。"
+                f"原因：电机当前处于 {st_name} 运行/过渡态，固件禁止在线切换控制模式"
+                "（位置闭环热切速度闭环时需先下发满足下限的非零目标转速）。\n"
+                f"处理：请先点击「■ 停机」待进入 READY 态后再切换，或先下发有效非零转速目标。"
             )
         if addr == mt.REG_SYS_CMD:
             return (

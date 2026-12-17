@@ -63,7 +63,7 @@
 | `0xFE04` | `SYS_BOARD_TAG` | TAG4 | 4 字节可见 ASCII 板型标识（如 `"DEMO"` = `0x44454D4FUL`），须与 `od_profile.json` 的 `board_tag` 一致 |
 | `0xFE06` | `SYS_FW_VER` | VER32 | 你的应用固件版本号（如 `v1.0.0` = `0x00010000UL`） |
 | `0xFE08` | `SYS_UID32` | U32 | 设备 32 位唯一 ID（用于 CMD/DATA/LOG 多口同板自动配对；无硬件 UID 时可填固定非零常量） |
-| `0xFE0A` | `SYS_CHAN_CAPS` | BITS | 物理通道能力位掩码：<br>`b0=CMD_MODBUS(必须置1)`、`b1=DATA_TELEM`、`b2=LOG_UART`、`b3=SYS_NVM`、`b4=SYS_RESET`、`b5=SYS_ABS_MTP`、`b6=TELEM_BIN32`、`b7=TELEM_JF4` |
+| `0xFE0A` | `SYS_CHAN_CAPS` | BITS | 通信与系统能力位掩码：<br>`b0=CMD_MODBUS(必须置1)`、`b1=DATA_TELEM`、`b2=LOG_STREAM`、`b3=SYS_NVM`、`b4=SYS_RESET`、`b5=SYS_ABS_MTP`、`b6=TELEM_BIN32`、`b7=TELEM_JF4` |
 | `0xFE0C` | `SYS_MOTOR_CAPS` | BITS | 电机能力位掩码（控制上位机下拉菜单显示哪些模式）：<br>`b0=HW_PHASE_CUR`、`b2=HW_TEMP`、`b5=HW_BRAKE`、`b8=FBK_ANGLE`<br>`b16=MODE_IDLE`、`b17=MODE_OPEN_VF`、`b18=MODE_LOCK_AXIS`、`b19=MODE_VOLTAGE`、`b20=MODE_TORQUE`、`b21=MODE_VELOCITY`、`b22=MODE_POSITION` |
 | `0xFE0E` | `SYS_SENSOR_TYPE` | U32 | 当前位置传感器：`0=NONE, 1=HALL, 2=ABS_RAW, 3=EXTERNAL, 4=ABZ` |
 | `0xFE10` | `SYS_SENSOR_MASK` | BITS | 支持传感器掩码（`1U << sensor_type`） |
@@ -133,7 +133,7 @@
 | --- | --- | --- |
 | **纯 RAM 在线调参（无 NVM）** | `0xFE0A` 清零 `b3 (SYS_NVM)` | 隐出「保存至 NVM」按钮与 NVM 脏态徽章，顶栏提示 `纯RAM`、权限列标 `可读写 (RW·RAM)`；200 ms 轮询不再读 `0xFE20`，台架 `nvm` 组自动 `SKIP`。**`stop_only` 运行态安全锁定不受影响**；建议搭配「导出/对比快照」留存参数后回写代码默认值。 |
 | **无软复位（仅硬件复位/断电重启）** | `0xFE0A` 清零 `b4 (SYS_RESET)` | 隐出「软复位」按钮；「安全退出」流程自动跳过 `SYS_CMD=0xA55A0002` 步骤，不再发送软复位帧。 |
-| **仅单口 Modbus（无高速示波/日志口）** | `0xFE0A` 清零 `b1 (DATA_TELEM)` / `b2 (LOG_UART)` | 隐出顶栏 `DATA` / `LOG` 入口、隐藏「自动化实验」页与示波器遥测源栏；200/600 ms 轮询、建链同步与安全退出均**零访问** `0x0106` / `0x011C`。 |
+| **仅单口 Modbus（无高速示波/日志口）** | `0xFE0A` 清零 `b1 (DATA_TELEM)` / `b2 (LOG_STREAM)` | 隐出顶栏 `DATA` / `LOG` 入口、隐藏「自动化实验」页与示波器遥测源栏；200/600 ms 轮询、建链同步与安全退出均**零访问** `0x0106` / `0x011C`。 |
 | **精简控制模式（如仅速度闭环，无刹车/矢量）** | `0xFE0C` 仅置位 `b21 (MODE_VELOCITY)`，清零 `b5 (HW_BRAKE)`、`b19/b20` | 隐出「停机策略」行、「电流/电压矢量展开区」及未声明模式；200/600 ms 轮询与安全退出不再读写 `0x011A` 及 `0x010E..0x0116`。 |
 | **无相电流/温度传感器** | `0xFE0C` 清零 `b0 (HW_PHASE_CUR)` / `b2 (HW_TEMP)` | 顶栏自动隐出 `Iq` / `温度` 状态胶囊，避免恒显无意义的 `0.000` / `0.0 °C`。 |
 

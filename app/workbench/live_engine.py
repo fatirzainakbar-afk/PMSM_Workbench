@@ -329,8 +329,13 @@ class LiveTelemetryEngine:
       - 兼容 bin32 (自动识别 16/17/18)、VOFA+ JustFloat (任意 1..12 ch) 与通用 ASCII CSV。
     """
 
-    def __init__(self, ring_capacity: int = 200_000) -> None:
+    def __init__(
+        self,
+        ring_capacity: int = 200_000,
+        on_disconnected: Any = None,
+    ) -> None:
         self.ring = LiveRingBuffer(capacity=ring_capacity, max_channels=16)
+        self._on_disconnected = on_disconnected
         self._lock = threading.Lock()
         self._ser: Any = None
         self._thread: threading.Thread | None = None
@@ -534,7 +539,15 @@ class LiveTelemetryEngine:
         self.disconnect()
         try:
             ser = tr.open_byte_stream(device, baudrate=baudrate, timeout=0.005)
-            time.sleep(0.08)
+            if not tr.is_rtt_endpoint(device):
+                time.sleep(0.05)
+                try:
+                    ser.dtr = True
+                except Exception:
+                    pass
+                time.sleep(0.03)
+            else:
+                time.sleep(0.02)
             ser.reset_input_buffer()
         except Exception as exc:
             with self._lock:
@@ -547,6 +560,8 @@ class LiveTelemetryEngine:
             self.baudrate = baudrate
             self._raw_buf.clear()
             self._pending_clear = False
+            self._reconfig_active = False
+            self._seq_reset_grace_until = 0.0
             self._seq_initialized = False
             self._skip_next_drop_check = False
             self._foc_tick_acc = 0
@@ -585,6 +600,17 @@ class LiveTelemetryEngine:
 
     def is_connected(self) -> bool:
         return self._ser is not None and not self._stop_evt.is_set()
+
+    def ensure_dtr(self) -> None:
+        """对已连接的物理串口/USB-CDC 补发一次 DTR=1，确保板卡侧 USB VCP 链路门控处于就绪态。"""
+        ser = self._ser
+        dev = self.device
+        if ser is None or self._stop_evt.is_set() or tr.is_rtt_endpoint(dev):
+            return
+        try:
+            ser.dtr = True
+        except Exception:
+            pass
 
     def flush_rx(self) -> None:
         ser = self._ser
@@ -1148,8 +1174,15 @@ class LiveTelemetryEngine:
             ser = self._ser
             self._ser = None
             self.device = ""
+            with self._lock:
+                err_msg = self._last_error
             if ser is not None:
                 try:
                     ser.close()
+                except Exception:
+                    pass
+            if self._on_disconnected is not None:
+                try:
+                    self._on_disconnected(err_msg or "I/O 断开")
                 except Exception:
                     pass

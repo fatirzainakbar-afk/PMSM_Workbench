@@ -37,7 +37,7 @@ extern "C" {
 /* 通道与系统服务能力掩码 (0xFE0A SYS_CHAN_CAPS) */
 #define PMSM_WB_CHAN_CMD_MODBUS         (1UL << 0)
 #define PMSM_WB_CHAN_DATA_TELEM         (1UL << 1)
-#define PMSM_WB_CHAN_LOG_UART           (1UL << 2)
+#define PMSM_WB_CHAN_LOG_STREAM         (1UL << 2)
 #define PMSM_WB_CHAN_SYS_NVM            (1UL << 3)
 #define PMSM_WB_CHAN_SYS_RESET          (1UL << 4)
 #define PMSM_WB_CHAN_SYS_ABS_MTP        (1UL << 5)

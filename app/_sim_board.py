@@ -101,7 +101,7 @@ def build_profile_spec(name: str, board_tag_override: str | None = None) -> SimP
     full_chan = (
         mt.CHAN_CAP_CMD_MODBUS
         | mt.CHAN_CAP_DATA_TELEM
-        | mt.CHAN_CAP_LOG_UART
+        | mt.CHAN_CAP_LOG_STREAM
         | mt.CHAN_CAP_SYS_NVM
         | mt.CHAN_CAP_SYS_RESET
         | mt.CHAN_CAP_TELEM_BIN32

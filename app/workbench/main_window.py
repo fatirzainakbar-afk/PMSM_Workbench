@@ -56,6 +56,7 @@ import _modbus_core as mt  # noqa: E402
 import _od_profile as op  # noqa: E402
 import _ota_updater as ota  # noqa: E402
 import _telem_proto as tp  # noqa: E402
+import _transport as tr  # noqa: E402
 from workbench.bench_widget import BenchWidget  # noqa: E402
 from workbench.capabilities import (  # noqa: E402
     LinkSnapshot,
@@ -271,6 +272,7 @@ class MainWindow(QMainWindow):
     sig_debug_rx = Signal(bytes)
     sig_debug_err = Signal(str)
     sig_debug_unplugged = Signal(str)
+    sig_telem_unplugged = Signal(str)
     sig_poll_bundle = Signal(object)            # page-aware live poll bundle
     sig_board_synced = Signal(object)           # initial board state sync
     sig_reboot_completed = Signal(bool, str)    # post soft-reset readiness notify
@@ -304,7 +306,10 @@ class MainWindow(QMainWindow):
 
         self._link_gate = LinkGateManager()
         self.modbus = ModbusService()
-        self.telem = LiveTelemetryEngine(ring_capacity=200_000)
+        self.telem = LiveTelemetryEngine(
+            ring_capacity=200_000,
+            on_disconnected=lambda err: self.sig_telem_unplugged.emit(err),
+        )
         self.telem.configure_stream(protocol="off", schema_id=0, clear_ring=True)
         self.log_ser = ReadOnlyLogService(
             on_rx=lambda data: self.sig_debug_rx.emit(data),
@@ -315,7 +320,10 @@ class MainWindow(QMainWindow):
         self._poll_busy = False
         self._poll_tick_cnt = 0
         self._poll_force_page = False
+        self._tab_epoch = 0
         self._reboot_in_progress = False
+        self._reboot_reconn_ctx: tuple[int, bool, bool] | None = None
+        self._reboot_reconn_deadline: float = 0.0
         self._last_seen_epoch: int | None = None
         self._safe_exit_done = False
         self._safe_exit_worker: _SafeExitWorker | None = None
@@ -325,6 +333,8 @@ class MainWindow(QMainWindow):
         self._last_fault: int | None = None
         self._last_sensor_type: int | None = None
         self._last_studio_epoch: int | None = None
+        self._telem_dormant_group: int | None = None
+        self._telem_dormant_div: int = 1
         self._board_identity: bc.SysIdentity | None = None
         self._board_profile: op.OdProfile | None = None
         self._session_caps: SessionCapabilities = default_offline_capabilities()
@@ -339,6 +349,7 @@ class MainWindow(QMainWindow):
         self.sig_debug_rx.connect(self._on_debug_rx)
         self.sig_debug_err.connect(self._on_debug_err)
         self.sig_debug_unplugged.connect(self._on_debug_unplugged)
+        self.sig_telem_unplugged.connect(self._on_telem_unplugged)
         self.sig_poll_bundle.connect(self._on_poll_bundle)
         self.sig_board_synced.connect(self._apply_board_sync)
         self.sig_reboot_completed.connect(self._on_reboot_completed)
@@ -381,6 +392,7 @@ class MainWindow(QMainWindow):
         self.channel_bar.sig_links_changed.connect(self._refresh_link_gates)
         self.channel_bar.sig_cmd_connected.connect(self._on_cmd_connected)
         self.channel_bar.sig_cmd_disconnected.connect(self._on_cmd_disconnected)
+        self.channel_bar.sig_data_connected.connect(self._on_data_connected)
         self.channel_bar.sig_data_disconnected.connect(self._on_data_disconnected)
         self.channel_bar.sig_estop_clicked.connect(self._on_estop)
         self.channel_bar.sig_ports_updated.connect(self._on_ports_updated)
@@ -457,9 +469,18 @@ class MainWindow(QMainWindow):
     def _read_scope_stream_cfg(self) -> tuple[str, int, int]:
         if not hasattr(self, "scope_tab"):
             return "off", 0, 1
-        data = self.scope_tab.cb_group.currentData()
-        proto, gid = data if (isinstance(data, tuple) and len(data) >= 2) else ("off", 0)
         div = int(self.scope_tab.cb_div.currentData() or 1)
+        if self._reboot_in_progress:
+            return "off", 0, div
+        if (
+            hasattr(self, "tabs")
+            and self.tabs.currentWidget() is not self.monitor_tab
+            and not (hasattr(self, "studio_tab") and self.studio_tab.is_running())
+            and not (hasattr(self, "bench_tab") and self.bench_tab.is_running())
+        ):
+            return "off", 0, div
+        data = self.scope_tab.cb_group.confirmed_data() or self.scope_tab.cb_group.currentData()
+        proto, gid = data if (isinstance(data, tuple) and len(data) >= 2) else ("off", 0)
         return str(proto), int(gid), div
 
     def _on_ports_updated(self, all_ports: list[Any]) -> None:
@@ -817,12 +838,132 @@ class MainWindow(QMainWindow):
         self._poll_force_page = True
         self._sync_board_controls_async()
 
+    def _clear_telem_dormant(self) -> None:
+        self._telem_dormant_group = None
+        self._telem_dormant_div = 1
+        self.channel_bar.set_telem_dormant(False)
+
+    def _sleep_page_telem(
+        self,
+        *,
+        group_override: int | None = None,
+        div_override: int | None = None,
+    ) -> bool:
+        """切离「实时监控」页且顶部 DATA 已连接时，向板卡源头关波 (0x0106=0) 释放 SWD/USB 总线与 CPU。"""
+        if (
+            self._telem_dormant_group is not None
+            or not self.modbus.is_connected()
+            or not self.telem.is_connected()
+            or not self._session_caps.engine.allow_telem_write
+            or self.studio_tab.is_running()
+            or self.bench_tab.is_running()
+            or self._reboot_in_progress
+        ):
+            return False
+        if group_override is not None and group_override > 0:
+            cur_gid = int(group_override)
+        else:
+            cur_data = self.scope_tab.cb_group.confirmed_data() or self.scope_tab.cb_group.currentData()
+            cur_gid = int(cur_data[1]) if (isinstance(cur_data, tuple) and len(cur_data) >= 2) else 0
+            if cur_gid <= 0 and self.telem.protocol != "off":
+                cur_gid = int(self.telem.schema_id)
+        if cur_gid <= 0:
+            return False
+        if div_override is not None and div_override >= 1:
+            cur_div = int(div_override)
+        else:
+            cur_div_raw = self.scope_tab.cb_div.confirmed_data() or self.scope_tab.cb_div.currentData() or self.telem.div or 1
+            cur_div = max(1, int(cur_div_raw))
+
+        self.telem.begin_reconfig()
+        ok, _, _ = self.modbus.write_u32(mt.REG_TELEM_GROUP, 0)
+        if not ok:
+            self.telem.cancel_reconfig()
+            return False
+        self._telem_dormant_group = cur_gid
+        self._telem_dormant_div = cur_div
+        self.telem.flush_rx()
+        self.telem.configure_stream(protocol="off", schema_id=0, div=cur_div, clear_ring=True)
+        self.scope_tab.stop_timer()
+        self.channel_bar.set_telem_dormant(True, cur_gid)
+        return True
+
+    def _wake_page_telem(self) -> bool:
+        """切回「实时监控」页时，将页外休眠的遥测组写回板卡并无损重置序列基准。"""
+        if self._telem_dormant_group is None:
+            return False
+        if (
+            self.studio_tab.is_running()
+            or self.bench_tab.is_running()
+            or self._reboot_in_progress
+            or getattr(self.scope_tab, "_offline_mode", False)
+        ):
+            return False
+        gid = self._telem_dormant_group
+        div = self._telem_dormant_div
+        self._clear_telem_dormant()
+        if (
+            not self.modbus.is_connected()
+            or not self.telem.is_connected()
+            or not self._session_caps.engine.allow_telem_write
+        ):
+            self.scope_tab.sync_telem_ui(group_id=0, div=-1)
+            return False
+        self.telem.ensure_dtr()
+        self.telem.begin_reconfig()
+        ok, _, _ = self.modbus.write_u32(mt.REG_TELEM_GROUP, gid)
+        if not ok:
+            self.telem.cancel_reconfig()
+            self.scope_tab.sync_telem_ui(group_id=0, div=-1)
+            return False
+        self.telem.flush_rx()
+        # 无条件重组流并退出 begin_reconfig 静默期，杜绝引擎 _reconfig_active 残留导致 0 Hz
+        self.telem.configure_stream(schema_id=gid, div=div, clear_ring=True)
+        self.scope_tab.sync_telem_ui(group_id=gid, div=div)
+        self.channel_bar.refresh_telem_pill()
+        return True
+
     def _on_cmd_disconnected(self) -> None:
+        if not self._reboot_in_progress and time.monotonic() >= self._reboot_reconn_deadline:
+            self._reboot_reconn_ctx = None
+            self._reboot_reconn_deadline = 0.0
+            self.channel_bar.cancel_post_reboot_reconnect()
+        self._clear_telem_dormant()
         self._board_profile = None
         self.cli_widget.apply_profile(None)
         self.od_tab.apply_profile(None)
 
+    def _on_data_connected(self) -> None:
+        if self.modbus.is_connected() and not self._reboot_in_progress:
+            self._sync_board_controls_async()
+
+    def _trigger_post_reboot_reconnect_if_armed(self) -> None:
+        ctx = self._reboot_reconn_ctx
+        if ctx is None or self._reboot_in_progress:
+            return
+        if time.monotonic() >= self._reboot_reconn_deadline:
+            self._reboot_reconn_ctx = None
+            self._reboot_reconn_deadline = 0.0
+            return
+        uid32, want_data, want_log = ctx
+        self.channel_bar.start_post_reboot_reconnect(
+            target_uid32=uid32,
+            want_cmd=True,
+            want_data=want_data,
+            want_log=want_log,
+        )
+
+    def _on_telem_unplugged(self, err: str) -> None:
+        self.channel_bar.force_disconnect_usb(f"检测到 DATA (USB遥测) 串口断开 ({err})")
+        self._trigger_post_reboot_reconnect_if_armed()
+
     def _on_data_disconnected(self, synchronous: bool) -> None:
+        was_dormant = self._telem_dormant_group is not None
+        self._clear_telem_dormant()
+        if was_dormant or self._reboot_in_progress:
+            # 页外休眠或软复位期间板卡遥测已为 0:OFF，仅同步示波器下拉框回 0:OFF 即可
+            self.scope_tab.sync_telem_ui(group_id=0, div=-1)
+            return
         self._auto_stop_board_telem_on_data_disconnect(synchronous=synchronous)
 
     def _on_od_profile_changed(self, prof: Any) -> None:
@@ -859,11 +1000,17 @@ class MainWindow(QMainWindow):
 
     def _on_studio_finished(self) -> None:
         self._sync_channel_driven_ui()
+        if self.tabs.currentWidget() is self.monitor_tab and self._telem_dormant_group is not None:
+            self._wake_page_telem()
         self._sync_board_controls_async()
 
     def _on_bench_finished(self, _all_ok: bool, _summary: str) -> None:
         self._poll_force_page = True
         self._sync_channel_driven_ui()
+        if self.telem.is_connected():
+            self.telem.arm_skip_next_drop()
+        if self.tabs.currentWidget() is self.monitor_tab and self._telem_dormant_group is not None:
+            self._wake_page_telem()
         if self.modbus.is_connected():
             self._sync_board_controls_async()
 
@@ -899,6 +1046,7 @@ class MainWindow(QMainWindow):
             self._poll_busy = True
             self._poll_tick_cnt += 1
             tick_n = self._poll_tick_cnt
+            tab_epoch = self._tab_epoch
             force_page = self._poll_force_page
             self._poll_force_page = False
             cur_w = self.tabs.currentWidget()
@@ -924,7 +1072,7 @@ class MainWindow(QMainWindow):
             studio_synced_epoch = self._last_studio_epoch if active_tab == "studio" else None
 
             def _poll() -> None:
-                bundle: dict[str, Any] = {"tab": active_tab}
+                bundle: dict[str, Any] = {"tab": active_tab, "tab_epoch": tab_epoch}
                 try:
                     ok_z0, sample, _ = self.modbus.read_zone0()
                     if not ok_z0 or sample is None:
@@ -1023,7 +1171,11 @@ class MainWindow(QMainWindow):
             self.channel_bar.update_live_sample(sample)
 
         cockpit = bundle.get("cockpit")
-        if isinstance(cockpit, dict):
+        if (
+            isinstance(cockpit, dict)
+            and bundle.get("tab_epoch") == self._tab_epoch
+            and self.tabs.currentWidget() is self.monitor_tab
+        ):
             self._apply_cockpit_mirror(cockpit)
 
         od_live = bundle.get("od_live")
@@ -1045,6 +1197,21 @@ class MainWindow(QMainWindow):
         self.quick_rail.sync_mirror(cfg)
         tg = int(cfg["telem_group"]) if "telem_group" in cfg else -1
         td = int(cfg["telem_div"]) if "telem_div" in cfg else -1
+        if self._telem_dormant_group is not None:
+            # 页外休眠态下严禁被任何在途旧轮询改写流协议或下拉框遥测组，仅同步分频
+            if td >= 1:
+                self.scope_tab.sync_telem_ui(group_id=-1, div=td)
+            return
+        if self.tabs.currentWidget() is not self.monitor_tab:
+            if td >= 1:
+                self.scope_tab.sync_telem_ui(group_id=-1, div=td)
+            if tg == 0:
+                self.scope_tab.sync_telem_ui(group_id=0, div=-1)
+            elif tg > 0:
+                # 当前位于非实时监控页但板卡仍在发波：直接转入页外休眠，绝不把协议切为 bin32 造成绿色 0 Hz 假象
+                if not self._sleep_page_telem(group_override=tg, div_override=(td if td >= 1 else None)):
+                    self.scope_tab.sync_telem_ui(group_id=tg, div=-1)
+            return
         if tg >= 0 or td >= 1:
             self.scope_tab.sync_telem_ui(group_id=tg, div=td)
 
@@ -1094,10 +1261,15 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"✓ 已从 {tag} 同步当前运行模式、同步核与遥测配置")
 
     def _on_tab_changed(self, _idx: int) -> None:
+        self._tab_epoch += 1
         if not self.modbus.is_connected() or self.studio_tab.is_running():
             return
         self._poll_force_page = True
         cur_w = self.tabs.currentWidget()
+        if cur_w is self.monitor_tab:
+            self._wake_page_telem()
+        else:
+            self._sleep_page_telem()
         if cur_w is self.od_tab:
             self.od_tab.refresh_all_params(silent=True)
         elif cur_w is self.studio_tab:
@@ -1116,6 +1288,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "实验运行中", "科研实验队列正在运行，暂不允许手动修改遥测配置。")
             return False
 
+        if write_group and group_id > 0:
+            self.telem.ensure_dtr()
         ok1, exc1, m1 = (True, None, "")
         ok2, exc2, m2 = (True, None, "")
         if write_div:
@@ -1160,6 +1334,7 @@ class MainWindow(QMainWindow):
         return False
 
     def _on_cli_telem_changed(self, group_id: int, div: int) -> None:
+        self._clear_telem_dormant()
         self.scope_tab.sync_telem_ui(group_id=group_id, div=div)
 
     def _on_od_sys_action(self, cmd: str, ok: bool, detail: str) -> None:
@@ -1170,6 +1345,13 @@ class MainWindow(QMainWindow):
     def _start_post_reboot_resync(self) -> None:
         if self._reboot_in_progress or not self.modbus.is_connected():
             return
+        uid32 = self._board_identity.uid32 if self._board_identity is not None else 0
+        want_data = bool(self._session_caps.engine.fw_has_data_telem)
+        want_log = bool(self._session_caps.engine.fw_has_log_uart)
+        self._reboot_reconn_ctx = (uid32, want_data, want_log)
+        self._reboot_reconn_deadline = time.monotonic() + 3.5
+        self._clear_telem_dormant()
+        self.scope_tab.sync_telem_ui(group_id=0, div=-1)
         self._reboot_in_progress = True
         self.od_tab.prepare_for_reboot()
         self._last_studio_epoch = None
@@ -1197,8 +1379,12 @@ class MainWindow(QMainWindow):
         self._reboot_in_progress = False
         self._poll_force_page = True
         if not self.modbus.is_connected():
+            if self.channel_bar.btn_mb_conn.isChecked():
+                self.channel_bar.force_disconnect_modbus("检测到 CMD (Modbus) 串口在软复位中断开")
+            self._trigger_post_reboot_reconnect_if_armed()
             return
         self._sync_board_controls_async()
+        self._trigger_post_reboot_reconnect_if_armed()
         cur_w = self.tabs.currentWidget()
         if cur_w is self.od_tab:
             self.od_tab.refresh_all_params(silent=True)
@@ -1214,9 +1400,12 @@ class MainWindow(QMainWindow):
         if addr == mt.REG_SYS_CMD and u32 == mt.SYSCMD_SOFT_RESET:
             self._start_post_reboot_resync()
             return
+        if addr == mt.REG_TELEM_GROUP:
+            self._clear_telem_dormant()
         self.quick_rail.sync_written_reg(addr, u32)
 
     def _on_open_npz_in_cockpit(self, npz_path: str) -> None:
+        self._clear_telem_dormant()
         self.scope_tab.load_npz_file(npz_path)
         self.btn_tog_scope.setChecked(True)
         self._sync_channel_driven_ui()
@@ -1293,6 +1482,7 @@ class MainWindow(QMainWindow):
 
     def _on_debug_unplugged(self, err: str) -> None:
         self.channel_bar.force_disconnect_debug(f"LOG 串口断开 ({err})")
+        self._trigger_post_reboot_reconnect_if_armed()
 
     # =========================================================================
     # 软件 OTA 检查更新与安全交接升级

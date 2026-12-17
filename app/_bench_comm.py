@@ -202,7 +202,7 @@ class SysIdentity:
 
     @property
     def has_log_uart(self) -> bool:
-        return bool(self.chan_caps & mt.CHAN_CAP_LOG_UART)
+        return bool(self.chan_caps & mt.CHAN_CAP_LOG_STREAM)
 
     @property
     def has_sys_nvm(self) -> bool:
@@ -989,6 +989,9 @@ def probe_chan_id_port(
                 ser.close()
             except Exception:
                 pass
+            if not tr.is_rtt_endpoint(device):
+                # 等待主机 USB-CDC 驱动完成关闭态 DTR=0 控制传输，避免紧接着重开端口时与 DTR=1 乱序竞态
+                time.sleep(0.05)
 
 
 def probe_single_port(
