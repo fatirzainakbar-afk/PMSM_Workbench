@@ -33,7 +33,7 @@ Built around an **open wire protocol + external object dictionary (`PMSM-EDS`)**
 | :--- | :--- |
 | **Live Monitor** | Protocol oscilloscope at **60 Hz** default (`30 / 60 / 120 Hz` selectable), synchronized with `0x0106` (VOFA+ JustFloat 4ch & 32-byte fixed-point binary 12ch frames with sequence counter, ISR flags, and CRC16); dual cursors, live FFT, lossless `.npz` recording & offline replay, quick console, embedded Modbus CLI, and colorized debug log. Panels auto-hide/show based on connected channels. |
 | **Parameter Table (`PMSM-EDS`)** | Auto-matches external `od_profile.json` using `0xFE04 (BOARD_TAG)` and `0xFE22 (OD_SCHEMA_HASH)`, with permission color coding, Enter-to-commit writes, one-click NVM save, and safe soft reset. |
-| **Calibration & Acceptance** | Single-UART Modbus bench polarity checks, Hall/encoder calibration, and staged functional acceptance tests with non-blocking safety gates and one-click C macro export. |
+| **Calibration & Acceptance** | Single-UART Modbus bench polarity checks, Hall/encoder calibration, staged functional acceptance tests, and zero-writeback **3-round offline motor parameter identification (`Rs / Ld / Lq / ψf / J / B / Tc`) with closed-loop dynamic verification**, non-blocking safety gates, and one-click C macro export. |
 | **Automated Experiments** | Ships with universal [`exp_speed_step_response.py`](experiments/exp_speed_step_response.py); mount any external `exp_*.py` folder directly from the UI via **Load Directory** (persisted automatically). |
 | **Serial Terminal** | Zero-handshake ASCII/HEX serial utility with periodic send and generic JustFloat / ASCII CSV waveform plotting. |
 
@@ -65,7 +65,7 @@ Implement only the tiers your board needs:
 | Tier | Transport | Unlocked Workbench Features |
 | :--- | :--- | :--- |
 | **Level 1 (Required)** | 1× UART (`CMD`, Modbus RTU) | Auto-discovery, quick console, embedded Modbus CLI, external `od_profile.json` parameter tuning, NVM save/reset, single-UART calibration & acceptance |
-| **Level 2 (Optional)** | 1× High-speed UART / USB-CDC (`DATA`) | High-rate oscilloscope (JustFloat 4ch / 32 B binary 12ch), live FFT, lossless `.npz` capture, automated experiments |
+| **Level 2 (Optional)** | 1× High-speed UART / USB-CDC (`DATA`) | High-rate oscilloscope (JustFloat 4ch / 32 B binary 12ch), live FFT, lossless `.npz` capture, offline parameter identification, automated experiments |
 | **Level 3 (Optional)** | 1× Read-only UART (`LOG`) | Colorized firmware log stream & 3-channel `UID32` auto-pairing |
 
 Integration kit included in this repository:
