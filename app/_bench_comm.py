@@ -39,7 +39,8 @@ JUSTFLOAT_TAIL = tp.JUSTFLOAT_TAIL
 DEBUG_RAW_BUF_MAX = 4096
 SERIAL_REOPEN_SETTLE_S = 0.15
 
-_IO_DISCONNECT_TOKENS = (
+# 物理端口/套接字级断联关键字（触发后无需重试，直接判定链路物理断开）
+_PORT_GONE_TOKENS = (
     "device not configured",
     "disconnected",
     "no such file",
@@ -47,12 +48,19 @@ _IO_DISCONNECT_TOKENS = (
     "not connected",
     "bad file descriptor",
     "port is closed",
-    "returned no data",
     "broken pipe",
     "connection reset",
     "connection refused",
     "(eof)",
 )
+
+_IO_DISCONNECT_TOKENS = _PORT_GONE_TOKENS + ("returned no data",)
+
+# Modbus 事务错误三分类常量
+ERR_NONE = ""
+ERR_MODBUS_EXCEPTION = "protocol_reject"          # 固件明确回复 0x01/0x02/0x03/0x04/0x06 异常帧（链路在线）
+ERR_UNSUPPORTED_SILENT = "capability_unsupported" # 目标指令连续无应答，但 0x0000 核心心跳在线（固件静默不支持该功能）
+ERR_LINK_LOST = "link_lost"                       # 连续重试及核心心跳均无应答，或物理端口已拔出（链路失联）
 
 # V3 能力位 (0x0012 CAPS)
 CAP_HW_PHASE_CUR = 1 << 0
@@ -154,6 +162,22 @@ class SysIdentity:
     nvm_state: int = 0
     od_schema_hash: int = 0
     core_ver: int = 0
+    vbase_mv: int = 0
+    ibase_ma: int = 0
+    pwm_arr_ticks: int = 0
+    pwm_deadtime_ns: int = 0
+
+    @property
+    def has_base_scale(self) -> bool:
+        return self.vbase_mv > 0 and self.ibase_ma > 0
+
+    @property
+    def vbase_v(self) -> float:
+        return self.vbase_mv / 1000.0
+
+    @property
+    def ibase_a(self) -> float:
+        return self.ibase_ma / 1000.0
 
     @property
     def od_schema_hash_hex(self) -> str:
@@ -371,6 +395,11 @@ def _looks_like_io_disconnect(msg: str) -> bool:
     return any(tok in low for tok in _IO_DISCONNECT_TOKENS)
 
 
+def _looks_like_port_gone(msg: str) -> bool:
+    low = msg.lower()
+    return any(tok in low for tok in _PORT_GONE_TOKENS)
+
+
 class DebugPort:
     """后台纯只读采集调试口 ASCII 文本日志（自动剥离二进制帧，不向固件发送任何命令）。"""
 
@@ -529,24 +558,29 @@ class DebugPort:
 # Modbus RTU 事务包装
 # ============================================================
 class ModbusDriver:
-    """对 pymodbus 串口客户端的精简事务封装，统一区分 Modbus 协议异常码与传输层断联。"""
+    """对 pymodbus 串口客户端的精简事务封装，统一实现显式清缓冲重试、存活探针甄别与强制停机通道。"""
 
     def __init__(
         self,
         port: str,
         baudrate: int,
         slave_id: int,
-        timeout_s: float = 0.6,
+        timeout_s: float = 0.35,
         inter_frame_s: float = 0.0,
+        max_retries: int = 2,
     ) -> None:
         self.port = port
         self.baudrate = baudrate
         self.slave_id = slave_id
         self.timeout_s = timeout_s
         self.inter_frame_s = max(0.0, inter_frame_s)
+        self.max_retries = max(0, int(max_retries))
         self.client: Any = None
         self.had_io_error = False
         self.disconnect_count = 0
+        self.last_error_kind: str = ERR_NONE
+        self.last_exc_code: int | None = None
+        self.retry_count_total: int = 0
         self._last_tx_end = 0.0
         self._lock: threading.RLock = threading.RLock()
 
@@ -575,6 +609,7 @@ class ModbusDriver:
                     self.port,
                     baudrate=self.baudrate,
                     timeout_s=self.timeout_s,
+                    retries=0,
                 )
             except Exception:
                 self.client = None
@@ -612,6 +647,8 @@ class ModbusDriver:
                     except Exception:
                         pass
                 self.had_io_error = False
+                self.last_error_kind = ERR_NONE
+                self.last_exc_code = None
             return ok
 
     def close(self) -> None:
@@ -639,39 +676,166 @@ class ModbusDriver:
                 return True
             return self.reconnect(timeout_s=timeout_s)
 
-    def _parse_err(self, resp: Any) -> tuple[int | None, str]:
-        if mt.is_modbus_exception(resp):
-            self.had_io_error = False
-            code = int(resp.exception_code)
-            return code, f"Modbus 异常 0x{code:02X}"
-        msg = str(resp)
-        if _looks_like_io_disconnect(msg):
-            self._mark_io_error()
-        return None, msg
+    def _drain_rx_garbage(self) -> None:
+        """重试前排空串口/RTT 接收缓冲中的迟到残帧或错位字节，防止半双工帧定界连锁错位。"""
+        if self.client is None:
+            return
+        sock = getattr(self.client, "socket", None)
+        if sock is None:
+            return
+        try:
+            if hasattr(sock, "reset_input_buffer"):
+                sock.reset_input_buffer()
+            else:
+                import select as _sel
 
-    def read_regs(self, addr: int, count: int) -> tuple[bool, list[int] | None, int | None, str]:
-        with self._lock:
-            if self.client is None:
-                return False, None, None, "未连接"
-            self._wait_inter_frame()
+                prev_to = sock.gettimeout()
+                sock.setblocking(False)
+                try:
+                    for _ in range(16):
+                        r, _, _ = _sel.select([sock], [], [], 0.0)
+                        if not r or not sock.recv(4096):
+                            break
+                except OSError:
+                    pass
+                finally:
+                    sock.settimeout(prev_to)
+        except Exception:
+            pass
+
+    def _probe_core_alive(self) -> bool:
+        """当某笔业务指令连续重试无响应时，补发 1 笔最小域 0 心跳读 FC03(0x0000, 2) 甄别固件是否仍在线。"""
+        if self.client is None:
+            return False
+        self._drain_rx_garbage()
+        time.sleep(0.015)
+        try:
+            rr = self.client.read_holding_registers(
+                address=mt.REG_FAULT_CODE,
+                count=2,
+                device_id=self.slave_id,
+            )
+        except Exception:
+            return False
+        finally:
+            self._last_tx_end = time.monotonic()
+        if not rr.isError():
+            return len(getattr(rr, "registers", [])) == 2
+        return bool(mt.is_modbus_exception(rr))
+
+    def _exec_transaction(
+        self,
+        op_fn: Any,
+        *,
+        addr: int,
+        retries: int | None = None,
+        probe_alive: bool = True,
+    ) -> tuple[bool, Any, int | None, str]:
+        """在总线锁内执行带显式清缓冲重试与三分类诊断的 Modbus RTU 事务。"""
+        if self.client is None:
+            self.last_error_kind = ERR_LINK_LOST
+            self.last_exc_code = None
+            return False, None, None, "未连接"
+
+        eff_retries = self.max_retries if retries is None else max(0, int(retries))
+        attempts = eff_retries + 1
+        last_msg = "无响应"
+
+        for attempt in range(attempts):
+            if attempt > 0:
+                self.retry_count_total += 1
+                self._drain_rx_garbage()
+                time.sleep(0.015)
+            else:
+                self._wait_inter_frame()
+
             try:
-                rr = self.client.read_holding_registers(address=addr, count=count, device_id=self.slave_id)
+                resp = op_fn()
             except Exception as exc:
-                self._mark_io_error()
-                return False, None, None, str(exc)
+                last_msg = str(exc)
+                if _looks_like_port_gone(last_msg):
+                    self.last_error_kind = ERR_LINK_LOST
+                    self.last_exc_code = None
+                    self._mark_io_error()
+                    return False, None, None, last_msg
+                continue
             finally:
                 self._last_tx_end = time.monotonic()
-            if rr.isError():
-                exc_code, msg = self._parse_err(rr)
+
+            if not resp.isError():
+                self.had_io_error = False
+                self.last_error_kind = ERR_NONE
+                self.last_exc_code = None
+                return True, resp, None, ""
+
+            if mt.is_modbus_exception(resp):
+                # 固件已明确收到请求并回复协议异常码 -> 链路正常在线，绝不盲目重试
+                code = int(resp.exception_code)
+                self.had_io_error = False
+                self.last_error_kind = ERR_MODBUS_EXCEPTION
+                self.last_exc_code = code
+                return False, None, code, f"Modbus 异常 0x{code:02X}"
+
+            last_msg = str(resp)
+            if _looks_like_port_gone(last_msg):
+                self.last_error_kind = ERR_LINK_LOST
+                self.last_exc_code = None
+                self._mark_io_error()
+                return False, None, None, last_msg
+
+        # 连续 attempts 次均未收到有效应答：可选通过核心心跳探针甄别「静默不支持」与「真断链」
+        self.last_exc_code = None
+        if probe_alive:
+            if (addr != mt.REG_FAULT_CODE) and self._probe_core_alive():
+                self.had_io_error = False
+                self.last_error_kind = ERR_UNSUPPORTED_SILENT
+                return (
+                    False,
+                    None,
+                    None,
+                    f"寄存器 0x{addr:04X} 连续 {attempts} 次无回应，但核心心跳在线 — 当前固件不具备该功能能力",
+                )
+            self.last_error_kind = ERR_LINK_LOST
+            self._mark_io_error()
+            return (
+                False,
+                None,
+                None,
+                f"Modbus 通信连续 {attempts} 次无有效回应 (0x{addr:04X}: {last_msg})，板卡通信已失联",
+            )
+
+        return False, None, None, last_msg
+
+    def read_regs(
+        self,
+        addr: int,
+        count: int,
+        *,
+        retries: int | None = None,
+        probe_alive: bool = True,
+    ) -> tuple[bool, list[int] | None, int | None, str]:
+        with self._lock:
+            ok, rr, exc_code, msg = self._exec_transaction(
+                lambda: self.client.read_holding_registers(address=addr, count=count, device_id=self.slave_id),
+                addr=addr,
+                retries=retries,
+                probe_alive=probe_alive,
+            )
+            if not ok or rr is None:
                 return False, None, exc_code, msg
-            self.had_io_error = False
             regs = list(getattr(rr, "registers", []))
             if len(regs) != count:
                 return False, None, None, f"返回字数不符: 期望 {count}, 实际 {len(regs)}"
             return True, regs, None, ""
 
-    def read_u32(self, addr: int) -> tuple[bool, int | None, int | None, str]:
-        ok, regs, exc_code, msg = self.read_regs(addr, 2)
+    def read_u32(
+        self,
+        addr: int,
+        *,
+        retries: int | None = None,
+        probe_alive: bool = True,
+    ) -> tuple[bool, int | None, int | None, str]:
+        ok, regs, exc_code, msg = self.read_regs(addr, 2, retries=retries, probe_alive=probe_alive)
         if not ok or regs is None:
             return False, None, exc_code, msg
         return True, mt.regs_to_u32(regs[0], regs[1]), None, ""
@@ -723,45 +887,77 @@ class ModbusDriver:
                             break
         return out
 
-    def write_u16(self, addr: int, val16: int) -> tuple[bool, int | None, str]:
+    def write_u16(
+        self,
+        addr: int,
+        val16: int,
+        *,
+        retries: int | None = None,
+        probe_alive: bool = True,
+    ) -> tuple[bool, int | None, str]:
         with self._lock:
-            if self.client is None:
-                return False, None, "未连接"
-            self._wait_inter_frame()
-            try:
-                wr = self.client.write_register(address=addr, value=val16 & 0xFFFF, device_id=self.slave_id)
-            except Exception as exc:
-                self._mark_io_error()
-                return False, None, str(exc)
-            finally:
-                self._last_tx_end = time.monotonic()
-            if wr.isError():
-                exc_code, msg = self._parse_err(wr)
-                return False, exc_code, msg
-            self.had_io_error = False
-            return True, None, ""
+            ok, _wr, exc_code, msg = self._exec_transaction(
+                lambda: self.client.write_register(address=addr, value=val16 & 0xFFFF, device_id=self.slave_id),
+                addr=addr,
+                retries=retries,
+                probe_alive=probe_alive,
+            )
+            return ok, exc_code, msg
 
-    def write_multi(self, addr: int, regs: list[int]) -> tuple[bool, int | None, str]:
+    def write_multi(
+        self,
+        addr: int,
+        regs: list[int],
+        *,
+        retries: int | None = None,
+        probe_alive: bool = True,
+    ) -> tuple[bool, int | None, str]:
+        vals = [r & 0xFFFF for r in regs]
         with self._lock:
-            if self.client is None:
-                return False, None, "未连接"
-            self._wait_inter_frame()
-            try:
-                wr = self.client.write_registers(address=addr, values=[r & 0xFFFF for r in regs], device_id=self.slave_id)
-            except Exception as exc:
-                self._mark_io_error()
-                return False, None, str(exc)
-            finally:
-                self._last_tx_end = time.monotonic()
-            if wr.isError():
-                exc_code, msg = self._parse_err(wr)
-                return False, exc_code, msg
-            self.had_io_error = False
-            return True, None, ""
+            ok, _wr, exc_code, msg = self._exec_transaction(
+                lambda: self.client.write_registers(address=addr, values=vals, device_id=self.slave_id),
+                addr=addr,
+                retries=retries,
+                probe_alive=probe_alive,
+            )
+            return ok, exc_code, msg
 
-    def write_u32(self, addr: int, val32: int) -> tuple[bool, int | None, str]:
+    def write_u32(
+        self,
+        addr: int,
+        val32: int,
+        *,
+        retries: int | None = None,
+        probe_alive: bool = True,
+    ) -> tuple[bool, int | None, str]:
         lo, hi = mt.s32_to_regs(val32)
-        return self.write_multi(addr, [lo, hi])
+        return self.write_multi(addr, [lo, hi], retries=retries, probe_alive=probe_alive)
+
+    def force_emergency_stop(
+        self,
+        *,
+        clear_targets: bool = True,
+        allow_vectors: bool = True,
+    ) -> tuple[bool, str]:
+        """最高优先级强制停机收口：无视此前 `had_io_error` 软标志，只要底层句柄未关即清缓冲重试下发 `RUN_CMD=0` 并清零给定。"""
+        with self._lock:
+            if self.client is None:
+                return False, "Modbus 句柄未打开"
+            self._drain_rx_garbage()
+            ok_stop, _exc, msg_stop = self.write_u32(mt.REG_RUN_CMD, 0, retries=3, probe_alive=False)
+            if not ok_stop:
+                self.last_error_kind = ERR_LINK_LOST
+                self._mark_io_error()
+                return False, f"连续 4 次下发停机指令 (RUN_CMD=0) 均无有效响应 ({msg_stop})"
+
+            self.had_io_error = False
+            self.last_error_kind = ERR_NONE
+            if clear_targets:
+                self.write_u32(mt.REG_SPD_TARGET, 0, retries=1, probe_alive=False)
+                if allow_vectors:
+                    self.write_multi(mt.REG_ID_SHADOW, [0, 0, 0, 0], retries=0, probe_alive=False)
+                    self.write_multi(mt.REG_UD_SHADOW, [0, 0, 0, 0, 1, 0], retries=0, probe_alive=False)
+            return True, "已确认板卡停机并清零目标给定 (RUN_CMD=0)"
 
     def write_vectors(self, id_pu: float, iq_pu: float, ud_pu: float, uq_pu: float) -> tuple[bool, str]:
         id_lo, id_hi = mt.s32_to_regs(mt.float_to_q16(id_pu))
@@ -840,6 +1036,23 @@ class ModbusDriver:
         if proto_ver < mt.SYS_PROTO_VER_MIN:
             return False, None, f"自描述协议版本过低 ({mt.decode_fw_ver(proto_ver)} < {mt.decode_fw_ver(mt.SYS_PROTO_VER_MIN)})"
 
+        vbase_mv = 0
+        ibase_ma = 0
+        pwm_arr_ticks = 0
+        pwm_deadtime_ns = 0
+        ok_ext, ext_regs, _, _ = self.read_regs(
+            mt.REG_SYS_EXT_BASE,
+            mt.SYS_EXT_REG_COUNT,
+            retries=0,
+            probe_alive=False,
+        )
+        if ok_ext and ext_regs is not None and len(ext_regs) >= mt.SYS_EXT_REG_COUNT:
+            vbase_mv = mt.regs_to_u32(ext_regs[0], ext_regs[1])
+            ibase_ma = mt.regs_to_u32(ext_regs[2], ext_regs[3])
+            pwm_scale = mt.regs_to_u32(ext_regs[4], ext_regs[5])
+            pwm_arr_ticks = pwm_scale & 0xFFFF
+            pwm_deadtime_ns = (pwm_scale >> 16) & 0xFFFF
+
         ident = SysIdentity(
             magic=magic,
             proto_ver=proto_ver,
@@ -860,6 +1073,10 @@ class ModbusDriver:
             nvm_state=u32(16),
             od_schema_hash=u32(17),
             core_ver=u32(18),
+            vbase_mv=vbase_mv,
+            ibase_ma=ibase_ma,
+            pwm_arr_ticks=pwm_arr_ticks,
+            pwm_deadtime_ns=pwm_deadtime_ns,
         )
         return True, ident, ""
 
@@ -912,15 +1129,18 @@ def probe_cmd_port(
     slave_id: int = 1,
     timeout_s: float = 0.22,
 ) -> tuple[bool, SysIdentity | None, str]:
-    """向疑似 CMD (Modbus RTU) 口发送单帧只读 FC03(0xFE00, 36)，校验 Magic=='PMS3'。"""
-    drv = ModbusDriver(device, baudrate, slave_id, timeout_s=timeout_s)
+    """向疑似 CMD (Modbus RTU) 口发送单帧只读 FC03(0xFE00, 38)，校验 Magic=='PMS3'（0 重试快速扫描）。"""
+    drv = ModbusDriver(device, baudrate, slave_id, timeout_s=timeout_s, max_retries=0)
     try:
         if not drv.connect(settle_s=0.04):
             return False, None, f"无法打开串口 {device}"
-        ok, ident, msg = drv.read_sys_identity()
-        if ok and ident is not None:
+        ok, regs, _, msg = drv.read_regs(mt.REG_SYS_BASE, mt.SYS_REG_COUNT, retries=0, probe_alive=False)
+        if not ok or regs is None:
+            return False, None, msg or "无有效 0xFE00 应答"
+        ok_id, ident, msg_id = drv.read_sys_identity()
+        if ok_id and ident is not None:
             return True, ident, ""
-        return False, None, msg or "无有效 0xFE00 应答"
+        return False, None, msg_id or "无有效 0xFE00 应答"
     except Exception as exc:
         return False, None, str(exc)
     finally:

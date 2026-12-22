@@ -118,10 +118,13 @@ hiddenimports = [
     "_bench_cases_static",
     "_bench_cases_motion",
     "_bench_suite",
+    "_param_ident",
     "_transport",
     "workbench.capabilities",
     "workbench.channel_controller",
+    "workbench.ident_runner",
     "workbench.monitor_panels",
+    "workbench.param_ident_widget",
     "workbench.experiments",
     "workbench.experiments.base",
 ]

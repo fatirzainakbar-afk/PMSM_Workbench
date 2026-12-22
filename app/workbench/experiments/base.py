@@ -90,10 +90,12 @@ class ExperimentContext:
         self._on_run_done = on_run_done
         self.runs: list[dict[str, Any]] = []
 
-        # 当前单次录波句柄状态
+        # 当前单次录波句柄状态与入口快照自动回滚记录
         self._rec_events: list[tc.PhaseEvent] = []
         self._rec_t0: float = 0.0
         self._rec_dt_eff: float = 1.0 / max(1.0, fs_foc_hz)
+        self.entry_restore_map: dict[str, int | None] = {}
+        self.last_abort_error: tc.AbortRunError | None = None
 
     @property
     def is_aborted(self) -> bool:
@@ -111,24 +113,36 @@ class ExperimentContext:
 
     def snapshot_od(self) -> dict[str, Any]:
         drv = self.modbus.driver()
-        if drv is None:
+        if drv is None or not self.modbus.is_connected():
             return {}
         # 20 kHz 高速流在线时插入轻微节流间隔，避免快照连续多笔读与 DATA 争抢共用 SWD 总线
         pace = 0.004 if (self.telem.is_connected() and self.telem.protocol != "off") else 0.0
         with self.modbus.lock():
-            return tc._read_snapshot(drv, pace_s=pace)
+            snap = tc._read_snapshot(drv, pace_s=pace)
+        if not self.entry_restore_map and snap:
+            self.entry_restore_map = {
+                "ctrl_mode": snap.get("ctrl_mode") if isinstance(snap.get("ctrl_mode"), int) else None,
+                "stop_mode": snap.get("stop_mode") if isinstance(snap.get("stop_mode"), int) else None,
+                "telem_div": snap.get("telem_div") if isinstance(snap.get("telem_div"), int) else None,
+                "telem_group": snap.get("telem_group") if isinstance(snap.get("telem_group"), int) else 0,
+                "sync_mode": snap.get("spd_sync_mode") if isinstance(snap.get("spd_sync_mode"), int) else None,
+            }
+        return snap
 
     def write_reg(self, addr: int, val32: int, label: str = "") -> None:
-        ok, _, msg = self.modbus.write_u32(addr, val32)
+        ok, exc, msg = self.modbus.write_u32(addr, val32)
         if not ok:
             tag = label or f"0x{addr:04X}"
-            raise tc.AbortRunError(f"写寄存器 {tag} 失败: {msg}")
+            ek, _ = self.modbus.last_error_meta()
+            err = tc.AbortRunError(f"写寄存器 {tag} 失败: {msg}", exc_code=exc, err_kind=ek, addr=addr)
+            self.last_abort_error = err
+            raise err
 
     def write_q16(self, addr: int, val_pu: float, label: str = "") -> None:
         self.write_reg(addr, mt.float_to_q16(val_pu), label=label)
 
     def safe_stop(self) -> None:
-        self.modbus.write_u32(tc.REG_RUN_CMD, 0)
+        self.modbus.emergency_stop()
 
     def prepare_stream(self, group_id: int, div: int, timeout_s: float = 1.2) -> tp.TelemSchema:
         schema = tp.resolve_telem_schema(
@@ -200,9 +214,12 @@ class ExperimentContext:
             now = time.monotonic()
             if now - last_poll >= 0.12:
                 last_poll = now
-                ok, regs, _exc, msg = self.modbus.read_regs(tc.REG_FAULT_CODE, 8)
+                ok, regs, exc, msg = self.modbus.read_regs(tc.REG_FAULT_CODE, 8)
                 if not ok or regs is None:
-                    raise tc.AbortRunError(f"Modbus 轮询失败: {msg}")
+                    ek, _ = self.modbus.last_error_meta()
+                    err = tc.AbortRunError(f"Modbus 轮询失败: {msg}", exc_code=exc, err_kind=ek, addr=tc.REG_FAULT_CODE)
+                    self.last_abort_error = err
+                    raise err
                 fault = mt.regs_to_u32(regs[0], regs[1])
                 spd_pu = mt.u32_to_s32(mt.regs_to_u32(regs[4], regs[5])) / tp.Q16_SCALE
                 iq_pu = mt.u32_to_s32(mt.regs_to_u32(regs[6], regs[7])) / tp.Q16_SCALE
@@ -367,6 +384,20 @@ class BaseExperiment(ABC):
 
     def validate_params(self, params: dict[str, Any]) -> tuple[bool, str]:
         """运行前参数合法性校验（可按需覆写）。"""
+        return True, ""
+
+    def check_support(
+        self,
+        caps: Any,
+        profile: Any = None,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        """
+        可选固件能力前置核验钩子：根据当前已连接固件的 `SessionCapabilities` 与 `OdProfile`
+        判断本工况是否可在所连固件平台上执行；不支持时返回 `(False, 明确中文原因)`。
+        默认返回 `(True, "")` 以保持对任意第三方实验脚本的零负担兼容。
+        """
+        _ = (caps, profile, params)
         return True, ""
 
     def estimate_runs(self, params: dict[str, Any]) -> int:

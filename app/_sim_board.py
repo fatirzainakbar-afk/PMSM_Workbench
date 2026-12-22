@@ -81,6 +81,9 @@ class SimProfileSpec:
     reg_types_raw: int
     spawn_data_pty: bool
     spawn_log_pty: bool
+    vbase_mv: int = 0
+    ibase_ma: int = 0
+    pwm_scale: int = 0
 
 
 def _pack_tag4(tag: str) -> int:
@@ -128,6 +131,9 @@ def build_profile_spec(name: str, board_tag_override: str | None = None) -> SimP
             reg_types_raw=(4 << 16) | (1 << 8) | 1,  # Spd=LSEF(ADRC), Iq/Id=PI
             spawn_data_pty=True,
             spawn_log_pty=True,
+            vbase_mv=27713,
+            ibase_ma=40000,
+            pwm_scale=(500 << 16) | 4250,
         )
 
     if key == "release":
@@ -148,6 +154,9 @@ def build_profile_spec(name: str, board_tag_override: str | None = None) -> SimP
             reg_types_raw=(1 << 16) | (1 << 8) | 1,  # PI
             spawn_data_pty=False,
             spawn_log_pty=False,
+            vbase_mv=27713,
+            ibase_ma=40000,
+            pwm_scale=(500 << 16) | 4250,
         )
 
     if key == "minimal":
@@ -380,6 +389,11 @@ class VirtualPMSMBoard:
                 lo_i = int(vr[0]) if vr is not None else 0
                 self.user_regs[ev.addr] = max(0, lo_i) & 0xFFFFFFFF
 
+        # 测试专用故障注入钩子（默认全关，供无响应重试、静默不支持与链路失联回归测试使用）
+        self.fault_drop_next_frames: int = 0
+        self.fault_silent_addrs: set[int] = set()
+        self.fault_mute_all: bool = False
+
     # ------------------------------------------------------------------
     # 启动 / 停止与虚拟串口列表
     # ------------------------------------------------------------------
@@ -458,114 +472,141 @@ class VirtualPMSMBoard:
             return True
 
     # ------------------------------------------------------------------
-    # 后台一阶电机动力学模型 (200 Hz)
+    # 锁步单拍电机动力学模型（遥测在线时随每一发波拍严格锁步推进，空闲时按墙钟子步推进）
     # ------------------------------------------------------------------
-    def _physics_loop(self) -> None:
-        dt = 0.005
-        while not self._stop_evt.is_set():
-            t0 = time.monotonic()
-            with self._lock:
-                self._sim_t += dt
-                # 平滑更新母线电压微小纹波
-                self.vbus_pu = 1.000 + 0.004 * math.sin(2.0 * math.pi * 1.2 * self._sim_t)
+    def _step_physics(self, dt: float) -> None:
+        self._sim_t += dt
+        # 平滑更新母线电压微小纹波
+        self.vbus_pu = 1.000 + 0.004 * math.sin(2.0 * math.pi * 1.2 * self._sim_t)
 
-                if self.state == 7:  # FAULT
-                    self.spd_pu *= 0.94
-                    self.iq_ref_pu = 0.0
-                    self.iq_fbk_pu *= 0.85
-                    self.id_fbk_pu *= 0.85
-                    if abs(self.spd_pu) < 0.003:
-                        self.spd_pu = 0.0
-                        self.quiescent = 1
-                elif self.run_cmd == 1:
-                    if self.state != 5:
-                        self.state = 5  # RUN
-                        self.quiescent = 0
-                        self._emit_log(f"[I][FSM] READY -> RUN (mode={mt.CTRL_MODE_NAMES.get(self.ctrl_mode, self.ctrl_mode)})")
-                    self.quiescent = 0
-                    if self.ctrl_mode == 2:  # VELOCITY
-                        acc_pu_s = max(0.2, self.user_regs.get(mt.REG_SPD_ACC_STEP, int(1.5 * 65536)) / 65536.0)
-                        dec_pu_s = max(0.2, self.user_regs.get(mt.REG_SPD_DEC_STEP, int(2.0 * 65536)) / 65536.0)
-                        err = self.spd_target_pu - self.spd_pu
-                        rate = acc_pu_s if (err * self.spd_pu >= 0.0) else dec_pu_s
-                        max_step = rate * dt
-                        if abs(err) <= max_step:
-                            self.spd_pu = self.spd_target_pu
-                        else:
-                            self.spd_pu += math.copysign(max_step, err)
-                        # 一阶惯性 + 轻微周期负载扰动（方便观察示波器与 FFT 峰值）
-                        ripple = 0.0035 * math.sin(2.0 * math.pi * 18.0 * self._sim_t)
-                        self.spd_obs_pu = self.spd_pu + ripple
-                        self.dist_obs_pu = 0.04 * math.sin(2.0 * math.pi * 3.0 * self._sim_t)
-                        iq_cmd = max(-0.6, min(0.6, 1.8 * err + 0.08 * self.spd_pu + 0.02 * math.sin(2.0 * math.pi * 6.0 * self._sim_t)))
-                        self.iq_ref_pu = iq_cmd
-                        self.iq_fbk_pu += 0.35 * (iq_cmd - self.iq_fbk_pu)
-                        self.id_fbk_pu += 0.35 * (self.id_ref_pu - self.id_fbk_pu)
-                        self.uq_ref_pu = max(-0.95, min(0.95, 0.72 * self.spd_pu + 0.25 * self.iq_fbk_pu))
-                        self.ud_ref_pu = -0.05 * self.spd_pu * self.iq_fbk_pu
-                    elif self.ctrl_mode == 1:  # TORQUE
-                        self.iq_fbk_pu += 0.35 * (self.iq_ref_pu - self.iq_fbk_pu)
-                        self.id_fbk_pu += 0.35 * (self.id_ref_pu - self.id_fbk_pu)
-                        self.spd_pu = max(-1.0, min(1.0, self.spd_pu + (self.iq_fbk_pu - 0.15 * self.spd_pu) * dt * 2.0))
-                        self.spd_obs_pu = self.spd_pu
-                        self.uq_ref_pu = max(-0.95, min(0.95, 0.7 * self.spd_pu + 0.25 * self.iq_fbk_pu))
-                    elif self.ctrl_mode == 4:  # VOLTAGE
-                        self.spd_pu += 0.15 * (self.uq_ref_pu - self.spd_pu)
-                        self.spd_obs_pu = self.spd_pu
-                        self.iq_fbk_pu = 0.25 * (self.uq_ref_pu - 0.7 * self.spd_pu)
-                        self.id_fbk_pu = 0.15 * self.ud_ref_pu
-                    elif self.ctrl_mode == 5:  # OPEN_VF
-                        self.spd_pu = max(-1.0, min(1.0, self.vf_step_pu * 25.0))
-                        self.spd_obs_pu = self.spd_pu
-                        self.iq_fbk_pu = 0.12
-                        self.id_fbk_pu = 0.04
-                    elif self.ctrl_mode == 6:  # LOCK_AXIS
-                        self.spd_pu = 0.0
-                        self.spd_obs_pu = 0.0
-                        self.id_fbk_pu += 0.3 * (max(0.10, self.id_ref_pu) - self.id_fbk_pu)
-                        self.iq_fbk_pu *= 0.8
-                    else:  # IDLE
-                        self.spd_pu *= 0.96
-                        self.spd_obs_pu = self.spd_pu
-                        self.iq_fbk_pu *= 0.85
+        if self.state == 7:  # FAULT
+            self.spd_pu *= math.exp(-dt / 0.08)
+            self.iq_ref_pu = 0.0
+            self.iq_fbk_pu *= math.exp(-dt / 0.02)
+            self.id_fbk_pu *= math.exp(-dt / 0.02)
+            if abs(self.spd_pu) < 0.003:
+                self.spd_pu = 0.0
+                self.quiescent = 1
+        elif self.run_cmd == 1:
+            if self.state != 5:
+                self.state = 5  # RUN
+                self.quiescent = 0
+                self._emit_log(f"[I][FSM] READY -> RUN (mode={mt.CTRL_MODE_NAMES.get(self.ctrl_mode, self.ctrl_mode)})")
+            self.quiescent = 0
+            if self.ctrl_mode == 2:  # VELOCITY
+                acc_pu_s = max(0.2, self.user_regs.get(mt.REG_SPD_ACC_STEP, int(1.5 * 65536)) / 65536.0)
+                dec_pu_s = max(0.2, self.user_regs.get(mt.REG_SPD_DEC_STEP, int(2.0 * 65536)) / 65536.0)
+                err = self.spd_target_pu - self.spd_pu
+                rate = acc_pu_s if (err * self.spd_pu >= 0.0) else dec_pu_s
+                max_step = rate * dt
+                if abs(err) <= max_step:
+                    self.spd_pu = self.spd_target_pu
                 else:
-                    # 停机减速
-                    if self.state == 5:
-                        self.state = 6  # RAMPDN
-                        self._emit_log("[I][FSM] RUN -> RAMPDN")
-                    dec_rate = 3.5 if (self.stop_mode == 1 and self._has_brake()) else 1.8
-                    if abs(self.spd_pu) <= dec_rate * dt:
-                        self.spd_pu = 0.0
-                    else:
-                        self.spd_pu -= math.copysign(dec_rate * dt, self.spd_pu)
-                    self.spd_obs_pu = self.spd_pu
-                    self.iq_ref_pu = 0.0
-                    self.iq_fbk_pu *= 0.82
-                    self.id_fbk_pu *= 0.82
-                    self.uq_ref_pu *= 0.85
-                    self.ud_ref_pu *= 0.85
-                    if abs(self.spd_pu) < 0.002 and abs(self.iq_fbk_pu) < 0.005:
-                        self.spd_pu = 0.0
-                        self.spd_obs_pu = 0.0
-                        self.iq_fbk_pu = 0.0
-                        self.id_fbk_pu = 0.0
-                        if self.state != 4:
-                            self.state = 4  # READY
-                            self._emit_log("[I][FSM] RAMPDN -> READY (QUIESCENT=1)")
-                        self.quiescent = 1
+                    self.spd_pu += math.copysign(max_step, err)
+                # 一阶惯性 + 轻微周期负载扰动（方便观察示波器与 FFT 峰值）
+                ripple = 0.0035 * math.sin(2.0 * math.pi * 18.0 * self._sim_t)
+                self.spd_obs_pu = self.spd_pu + ripple
+                self.dist_obs_pu = 0.04 * math.sin(2.0 * math.pi * 3.0 * self._sim_t)
+                iq_cmd = max(-0.6, min(0.6, 1.35 * err + 0.08 * self.spd_pu + 0.02 * math.sin(2.0 * math.pi * 6.0 * self._sim_t)))
+                self.iq_ref_pu = iq_cmd
+                alpha_c = 1.0 - math.exp(-dt / 0.004)
+                self.iq_fbk_pu += alpha_c * (iq_cmd - self.iq_fbk_pu)
+                self.id_fbk_pu += alpha_c * (self.id_ref_pu - self.id_fbk_pu)
+                self.uq_ref_pu = max(-0.95, min(0.95, 0.72 * self.spd_pu + 0.25 * self.iq_fbk_pu))
+                self.ud_ref_pu = -0.05 * self.spd_pu * self.iq_fbk_pu
+            elif self.ctrl_mode == 1:  # TORQUE
+                alpha_c = 1.0 - math.exp(-dt / 0.004)
+                self.iq_fbk_pu += alpha_c * (self.iq_ref_pu - self.iq_fbk_pu)
+                self.id_fbk_pu += alpha_c * (self.id_ref_pu - self.id_fbk_pu)
+                self.spd_pu = max(-1.8, min(1.8, self.spd_pu + (self.iq_fbk_pu - 0.15 * self.spd_pu) * dt * 2.0))
+                self.spd_obs_pu = self.spd_pu
+                self.uq_ref_pu = max(-0.95, min(0.95, 0.7 * self.spd_pu + 0.25 * self.iq_fbk_pu))
+            elif self.ctrl_mode == 4:  # VOLTAGE
+                rs_sim, flux_sim, vd_sim = 1.45, 0.60, 0.020
+                tm_sim, b_sim, tc_sim = 0.085, 0.055, 0.008
+                alpha_d = math.exp(-dt / 0.012)
+                alpha_q = math.exp(-dt / 0.015)
+                u_eff_d = max(0.0, self.ud_ref_pu - vd_sim) if self.ud_ref_pu > 0 else min(0.0, self.ud_ref_pu + vd_sim)
+                self.id_fbk_pu = alpha_d * self.id_fbk_pu + (1.0 - alpha_d) * (u_eff_d / rs_sim)
+                vd_q = vd_sim if self.iq_fbk_pu >= 0.0 else -vd_sim
+                iq_ss = (self.uq_ref_pu - vd_q - flux_sim * self.spd_pu) / rs_sim
+                self.iq_fbk_pu = alpha_q * self.iq_fbk_pu + (1.0 - alpha_q) * iq_ss
+                te_pu = flux_sim * self.iq_fbk_pu
+                tf_pu = b_sim * self.spd_pu + (math.copysign(tc_sim, self.spd_pu) if abs(self.spd_pu) > 1e-4 else 0.0)
+                self.spd_pu = max(-1.8, min(1.8, self.spd_pu + ((te_pu - tf_pu) / tm_sim) * dt))
+                self.spd_obs_pu = self.spd_pu
+            elif self.ctrl_mode == 5:  # OPEN_VF
+                self.spd_pu = max(-1.8, min(1.8, self.vf_step_pu * 25.0))
+                self.spd_obs_pu = self.spd_pu
+                self.iq_fbk_pu = 0.12
+                self.id_fbk_pu = 0.04
+            elif self.ctrl_mode == 6:  # LOCK_AXIS
+                self.spd_pu = 0.0
+                self.spd_obs_pu = 0.0
+                self.elec_angle_ticks = 0.0
+                rs_sim, vd_sim = 1.45, 0.020
+                u_eff_d = max(0.0, self.ud_ref_pu - vd_sim) if self.ud_ref_pu > 0 else min(0.0, self.ud_ref_pu + vd_sim)
+                u_eff_q = max(0.0, self.uq_ref_pu - vd_sim) if self.uq_ref_pu > 0 else min(0.0, self.uq_ref_pu + vd_sim)
+                alpha_d = math.exp(-dt / 0.012)
+                alpha_q = math.exp(-dt / 0.015)
+                self.id_fbk_pu = alpha_d * self.id_fbk_pu + (1.0 - alpha_d) * (u_eff_d / rs_sim)
+                self.iq_fbk_pu = alpha_q * self.iq_fbk_pu + (1.0 - alpha_q) * (u_eff_q / rs_sim)
+            else:  # IDLE
+                self.spd_pu *= math.exp(-dt / 0.12)
+                self.spd_obs_pu = self.spd_pu
+                self.iq_fbk_pu *= math.exp(-dt / 0.02)
+        else:
+            # 停机减速
+            if self.state == 5:
+                self.state = 6  # RAMPDN
+                self._emit_log("[I][FSM] RUN -> RAMPDN")
+            dec_rate = 3.5 if (self.stop_mode == 1 and self._has_brake()) else 1.8
+            if abs(self.spd_pu) <= dec_rate * dt:
+                self.spd_pu = 0.0
+            else:
+                self.spd_pu -= math.copysign(dec_rate * dt, self.spd_pu)
+            self.spd_obs_pu = self.spd_pu
+            self.iq_ref_pu = 0.0
+            decay_c = math.exp(-dt / 0.015)
+            self.iq_fbk_pu *= decay_c
+            self.id_fbk_pu *= decay_c
+            self.uq_ref_pu *= decay_c
+            self.ud_ref_pu *= decay_c
+            if abs(self.spd_pu) < 0.002 and abs(self.iq_fbk_pu) < 0.005:
+                self.spd_pu = 0.0
+                self.spd_obs_pu = 0.0
+                self.iq_fbk_pu = 0.0
+                self.id_fbk_pu = 0.0
+                if self.state != 4:
+                    self.state = 4  # READY
+                    self._emit_log("[I][FSM] RAMPDN -> READY (QUIESCENT=1)")
+                self.quiescent = 1
 
-                # 角度与温度更新
-                mech_rps = self.spd_pu * (self.spec.spd_base_rpm / 60.0)
-                d_mech_ticks = mech_rps * 65536.0 * dt
-                self.mech_angle_ticks = (self.mech_angle_ticks + d_mech_ticks) % 65536.0
-                self.elec_angle_ticks = (self.mech_angle_ticks * self.spec.pole_pairs) % 65536.0
-                self.pos_fbk_ticks += int(round(d_mech_ticks))
-                target_temp = 27.5 + 18.0 * (self.iq_fbk_pu ** 2 + self.id_fbk_pu ** 2)
-                self.temp_c += (target_temp - self.temp_c) * (dt * 0.25)
+        # 角度与温度更新
+        mech_rps = self.spd_pu * (self.spec.spd_base_rpm / 60.0)
+        d_mech_ticks = mech_rps * 65536.0 * dt
+        self.mech_angle_ticks = (self.mech_angle_ticks + d_mech_ticks) % 65536.0
+        self.elec_angle_ticks = (self.mech_angle_ticks * self.spec.pole_pairs) % 65536.0
+        self.pos_fbk_ticks += int(round(d_mech_ticks))
+        target_temp = 27.5 + 18.0 * (self.iq_fbk_pu ** 2 + self.id_fbk_pu ** 2)
+        self.temp_c += (target_temp - self.temp_c) * (dt * 0.25)
 
-            sleep_s = dt - (time.monotonic() - t0)
-            if sleep_s > 0:
-                time.sleep(sleep_s)
+    def _physics_loop(self) -> None:
+        last_t = time.monotonic()
+        while not self._stop_evt.is_set():
+            time.sleep(0.005)
+            now = time.monotonic()
+            elapsed = min(0.05, max(0.0, now - last_t))
+            last_t = now
+            with self._lock:
+                # 若 DATA 高速流正在激活，由 _data_loop 逐采样帧精确锁步推进物理时间，避免双线程重复推进
+                if self.telem_group != 0 and self._has_data_telem() and ("DATA" in self._ptys):
+                    continue
+                rem = elapsed
+                while rem > 1e-6:
+                    sub = min(0.002, rem)
+                    self._step_physics(sub)
+                    rem -= sub
 
     # ------------------------------------------------------------------
     # Modbus RTU 寄存器读写映射 (CMD 通道)
@@ -575,8 +616,8 @@ class VirtualPMSMBoard:
         if (addr & 1) != 0:
             return _EXC_ILLEGAL_ADDR, 0
 
-        # 0xFE00..0xFE24 系统自描述区 (单帧 38 regs 连续块；无 NVM 时 0xFE20 规范返回 0)
-        if mt.REG_SYS_BASE <= addr <= mt.REG_SYS_CORE_VER:
+        # 0xFE00..0xFE2A 系统自描述区 (单帧 38 regs 基础块 + 可选 6 regs 物理刻度扩展块)
+        if mt.REG_SYS_BASE <= addr <= mt.REG_SYS_PWM_SCALE:
             sys_map: dict[int, int] = {
                 mt.REG_SYS_MAGIC: mt.SYS_MAGIC_VAL,
                 mt.REG_SYS_PROTO_VER: mt.SYS_PROTO_VER_MIN,
@@ -598,6 +639,10 @@ class VirtualPMSMBoard:
                 mt.REG_SYS_OD_SCHEMA_HASH: self.od_schema_hash,
                 mt.REG_SYS_CORE_VER: self.spec.core_ver,
             }
+            if self.spec.vbase_mv > 0 and self.spec.ibase_ma > 0:
+                sys_map[mt.REG_SYS_VBASE_MV] = self.spec.vbase_mv
+                sys_map[mt.REG_SYS_IBASE_MA] = self.spec.ibase_ma
+                sys_map[mt.REG_SYS_PWM_SCALE] = self.spec.pwm_scale
             if addr in sys_map:
                 return _EXC_OK, sys_map[addr] & 0xFFFFFFFF
             return _EXC_ILLEGAL_ADDR, 0
@@ -840,6 +885,16 @@ class VirtualPMSMBoard:
             return body + struct.pack("<H", mt.crc16(body))
 
         with self._lock:
+            if self.fault_mute_all:
+                return None
+            if self.fault_drop_next_frames > 0:
+                self.fault_drop_next_frames -= 1
+                return None
+            if len(frame) >= 4 and self.fault_silent_addrs:
+                req_addr = (frame[2] << 8) | frame[3]
+                if req_addr in self.fault_silent_addrs:
+                    return None
+
             if fc == 0x03 and len(frame) == 8:
                 start = (frame[2] << 8) | frame[3]
                 count = (frame[4] << 8) | frame[5]
@@ -963,31 +1018,34 @@ class VirtualPMSMBoard:
         return body + struct.pack("<H", crc)
 
     def _build_telem_frame(self, group_id: int) -> bytes:
+        div = max(1, self.telem_div)
+        self._step_physics(float(div) / float(max(1, self.spec.foc_freq_hz)))
         seq = self._seq & 0xFFFF
-        self._seq = (self._seq + 1) & 0xFFFF
+        self._seq = (self._seq + div) & 0xFFFF
         n = random.gauss(0.0, 0.0012)
         e_deg_rad = (self.elec_angle_ticks / 65536.0) * 2.0 * math.pi
         ia = self.iq_fbk_pu * math.cos(e_deg_rad)
         ib = self.iq_fbk_pu * math.cos(e_deg_rad - 2.0 * math.pi / 3.0)
         ic = -(ia + ib)
 
-        if group_id == 16:  # BIN_ADRC (12ch 32B)
+        flags = (self.state & 0x07) | (0x80 if abs(self.spd_pu) > 0.01 else 0x00)
+        if group_id == 16:  # BIN_ADRC (12ch 32B, signed/unsigned Q14 PU)
             payload = struct.pack(
                 "<10h2H",
-                _clamp_i16(self.spd_target_pu * 32768.0),
-                _clamp_i16((self.spd_pu + n) * 32768.0),
-                _clamp_i16((self.spd_obs_pu + n * 0.5) * 32768.0),
-                _clamp_i16(self.dist_obs_pu * 32768.0),
-                _clamp_i16(self.iq_ref_pu * 32768.0),
-                _clamp_i16(self.iq_fbk_pu * 32768.0),
-                _clamp_i16((self.iq_fbk_pu + n) * 32768.0),
-                _clamp_i16((self.id_fbk_pu + n) * 32768.0),
-                _clamp_i16(self.uq_ref_pu * 32768.0),
-                _clamp_i16(self.ud_ref_pu * 32768.0),
-                _clamp_u16(self.vbus_pu * 16384.0),
+                _clamp_i16(self.spd_target_pu * tp.Q14_SCALE),
+                _clamp_i16((self.spd_pu + n) * tp.Q14_SCALE),
+                _clamp_i16((self.spd_obs_pu + n * 0.5) * tp.Q14_SCALE),
+                _clamp_i16(self.dist_obs_pu * tp.Q14_SCALE),
+                _clamp_i16(self.iq_ref_pu * tp.Q14_SCALE),
+                _clamp_i16(self.iq_fbk_pu * tp.Q14_SCALE),
+                _clamp_i16((self.iq_fbk_pu + n) * tp.Q14_SCALE),
+                _clamp_i16((self.id_fbk_pu + n) * tp.Q14_SCALE),
+                _clamp_i16(self.uq_ref_pu * tp.Q14_SCALE),
+                _clamp_i16(self.ud_ref_pu * tp.Q14_SCALE),
+                _clamp_u16(self.vbus_pu * tp.Q14_SCALE),
                 _clamp_u16(self.elec_angle_ticks),
             )
-            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 16, 0) + payload
+            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 16, flags) + payload
             return body + struct.pack("<H", tp.crc16_modbus(body))
 
         if group_id == 17:  # BIN_HALL_GEO
@@ -1001,15 +1059,15 @@ class VirtualPMSMBoard:
                 step_el,
                 _clamp_u16(self.elec_angle_ticks),
                 _clamp_u16(self.mech_angle_ticks),
-                _clamp_i16(self.spd_pu * 32768.0),
-                _clamp_i16(self.spd_obs_pu * 32768.0),
-                _clamp_i16(self.dist_obs_pu * 32768.0),
-                _clamp_i16(self.iq_ref_pu * 32768.0),
-                _clamp_i16(self.iq_fbk_pu * 32768.0),
+                _clamp_i16(self.spd_pu * tp.Q14_SCALE),
+                _clamp_i16(self.spd_obs_pu * tp.Q14_SCALE),
+                _clamp_i16(self.dist_obs_pu * tp.Q14_SCALE),
+                _clamp_i16(self.iq_ref_pu * tp.Q14_SCALE),
+                _clamp_i16(self.iq_fbk_pu * tp.Q14_SCALE),
                 sector,
                 hdir,
             )
-            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 17, 0) + payload
+            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 17, flags) + payload
             return body + struct.pack("<H", tp.crc16_modbus(body))
 
         if group_id == 18:  # BIN_FOC_INNER
@@ -1018,20 +1076,20 @@ class VirtualPMSMBoard:
             pwm_c = _clamp_u16(2000.0 + 1500.0 * math.sin(e_deg_rad + 2.0 * math.pi / 3.0))
             payload = struct.pack(
                 "<9h3H",
-                _clamp_i16(ia * 32768.0),
-                _clamp_i16(ib * 32768.0),
-                _clamp_i16(ic * 32768.0),
-                _clamp_i16(self.id_ref_pu * 32768.0),
-                _clamp_i16(self.id_fbk_pu * 32768.0),
-                _clamp_i16(self.iq_ref_pu * 32768.0),
-                _clamp_i16(self.iq_fbk_pu * 32768.0),
-                _clamp_i16(self.ud_ref_pu * 32768.0),
-                _clamp_i16(self.uq_ref_pu * 32768.0),
+                _clamp_i16(ia * tp.Q14_SCALE),
+                _clamp_i16(ib * tp.Q14_SCALE),
+                _clamp_i16(ic * tp.Q14_SCALE),
+                _clamp_i16(self.id_ref_pu * tp.Q14_SCALE),
+                _clamp_i16(self.id_fbk_pu * tp.Q14_SCALE),
+                _clamp_i16(self.iq_ref_pu * tp.Q14_SCALE),
+                _clamp_i16(self.iq_fbk_pu * tp.Q14_SCALE),
+                _clamp_i16(self.ud_ref_pu * tp.Q14_SCALE),
+                _clamp_i16(self.uq_ref_pu * tp.Q14_SCALE),
                 pwm_a,
                 pwm_b,
                 pwm_c,
             )
-            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 18, 0) + payload
+            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 18, flags) + payload
             return body + struct.pack("<H", tp.crc16_modbus(body))
 
         # JustFloat 4ch (1..6, Q16 标定 float32 + tail 00 00 80 7F)

@@ -115,7 +115,20 @@ class PhaseEvent:
 
 
 class AbortRunError(Exception):
-    """单次工况因急停、护栏触发或通信故障中止。"""
+    """单次工况因急停、护栏触发或通信/能力异常中止（可选携带底层 Modbus 异常码与错误分类）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        exc_code: int | None = None,
+        err_kind: str = "",
+        addr: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.exc_code = exc_code
+        self.err_kind = err_kind
+        self.addr = addr
 
 
 def _format_snap_u32(u32: int, fmt: str) -> Any:

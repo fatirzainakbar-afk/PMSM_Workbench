@@ -974,9 +974,11 @@ def create_modbus_client(
     endpoint: str,
     *,
     baudrate: int = 115200,
-    timeout_s: float = 0.6,
+    timeout_s: float = 0.35,
+    retries: int = 0,
 ) -> Any:
-    """按端点 URI 构造统一 Modbus RTU 客户端（串口 `ModbusSerialClient` 或 RTT `ModbusTcpClient(RTU)`）。"""
+    """按端点 URI 构造统一 Modbus RTU 客户端（默认关闭 pymodbus 黑盒重试，交由 ModbusDriver 显式清缓冲可控重试）。"""
+    eff_retries = max(0, int(retries))
     if is_rtt_endpoint(endpoint):
         from pymodbus.client import ModbusTcpClient
         from pymodbus.framer import FramerType
@@ -987,7 +989,7 @@ def create_modbus_client(
             port=port,
             framer=FramerType.RTU,
             timeout=timeout_s,
-            retries=1,
+            retries=eff_retries,
         )
 
     from pymodbus.client import ModbusSerialClient
@@ -999,6 +1001,7 @@ def create_modbus_client(
         stopbits=1,
         bytesize=8,
         timeout=timeout_s,
+        retries=eff_retries,
     )
 
 

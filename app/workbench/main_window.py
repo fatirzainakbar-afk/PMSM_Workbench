@@ -273,6 +273,7 @@ class MainWindow(QMainWindow):
     sig_debug_err = Signal(str)
     sig_debug_unplugged = Signal(str)
     sig_telem_unplugged = Signal(str)
+    sig_cmd_unplugged = Signal(str)
     sig_poll_bundle = Signal(object)            # page-aware live poll bundle
     sig_board_synced = Signal(object)           # initial board state sync
     sig_reboot_completed = Signal(bool, str)    # post soft-reset readiness notify
@@ -306,6 +307,7 @@ class MainWindow(QMainWindow):
 
         self._link_gate = LinkGateManager()
         self.modbus = ModbusService()
+        self.modbus.set_link_lost_handler(lambda err: self.sig_cmd_unplugged.emit(err))
         self.telem = LiveTelemetryEngine(
             ring_capacity=200_000,
             on_disconnected=lambda err: self.sig_telem_unplugged.emit(err),
@@ -350,6 +352,7 @@ class MainWindow(QMainWindow):
         self.sig_debug_err.connect(self._on_debug_err)
         self.sig_debug_unplugged.connect(self._on_debug_unplugged)
         self.sig_telem_unplugged.connect(self._on_telem_unplugged)
+        self.sig_cmd_unplugged.connect(self._on_cmd_unplugged)
         self.sig_poll_bundle.connect(self._on_poll_bundle)
         self.sig_board_synced.connect(self._apply_board_sync)
         self.sig_reboot_completed.connect(self._on_reboot_completed)
@@ -440,9 +443,10 @@ class MainWindow(QMainWindow):
         self.studio_tab.sig_plugins_changed.connect(lambda _n: self._sync_channel_driven_ui())
         self.tabs.addTab(self.studio_tab, "自动化实验")
 
-        self.bench_tab = BenchWidget(self.modbus)
+        self.bench_tab = BenchWidget(self.modbus, self.telem)
         self.bench_tab.sig_status.connect(lambda m: self.statusBar().showMessage(m))
         self.bench_tab.sig_finished.connect(self._on_bench_finished)
+        self.bench_tab.sig_running_changed.connect(lambda _r: self._recompute_capabilities())
         self.tabs.addTab(self.bench_tab, "标定与验收")
 
         self.generic_tab = GenericSerialWidget(owner_lookup=self.channel_bar.active_port_owner)
@@ -711,6 +715,8 @@ class MainWindow(QMainWindow):
         self.quick_rail.apply_capabilities(caps)
         self.od_tab.apply_capabilities(caps)
         self.scope_tab.apply_capabilities(caps)
+        self.studio_tab.apply_capabilities(caps, self._board_profile)
+        self.bench_tab.apply_capabilities(caps)
 
         cur_w = self.tabs.currentWidget()
         if (
@@ -953,6 +959,16 @@ class MainWindow(QMainWindow):
             want_log=want_log,
         )
 
+    def _on_cmd_unplugged(self, err: str) -> None:
+        if self._reboot_in_progress:
+            return
+        if self.studio_tab.is_running():
+            self.studio_tab.abort_running()
+        if self.bench_tab.is_running():
+            self.bench_tab.abort_running("CMD (Modbus) 通信无响应已断开")
+        self.channel_bar.force_disconnect_modbus(err)
+        self._trigger_post_reboot_reconnect_if_armed()
+
     def _on_telem_unplugged(self, err: str) -> None:
         self.channel_bar.force_disconnect_usb(f"检测到 DATA (USB遥测) 串口断开 ({err})")
         self._trigger_post_reboot_reconnect_if_armed()
@@ -1019,13 +1035,13 @@ class MainWindow(QMainWindow):
             self.studio_tab.abort_running()
         if self.bench_tab.is_running():
             self.bench_tab.abort_running("全局急停 E-STOP")
-        if self.modbus.is_connected():
+        if self.modbus.is_connected() or self.modbus.driver() is not None:
             ok, msg = self.modbus.emergency_stop()
             self.cli_widget.log_ui_action("dis ; spd 0  (E-STOP)", ok, msg)
             if ok:
                 self.quick_rail.sync_estop_zero()
             self.statusBar().showMessage(f"⛔ 急停触发: {msg}")
-            if not ok:
+            if not ok and self.isVisible():
                 QMessageBox.critical(self, "急停通信异常", msg)
         else:
             self.statusBar().showMessage("⛔ 急停触发（CMD 未连接，已中止实验）")
@@ -1149,11 +1165,16 @@ class MainWindow(QMainWindow):
             return
         sample: bc.Zone0Sample | None = bundle.get("zone0")
         if sample is not None:
-            if sample.od_epoch > 0 and self._last_seen_epoch is not None and sample.od_epoch < self._last_seen_epoch:
-                self.od_tab.prepare_for_reboot()
-                self._last_studio_epoch = None
-                self._poll_force_page = True
-                self._sync_board_controls_async()
+            if sample.od_epoch > 0 and self._last_seen_epoch is not None and sample.od_epoch != self._last_seen_epoch:
+                if sample.od_epoch < self._last_seen_epoch:
+                    self.od_tab.prepare_for_reboot()
+                    self._last_studio_epoch = None
+                    self._poll_force_page = True
+                    self._sync_board_controls_async()
+                    if not self.bench_tab.is_running():
+                        self.bench_tab.invalidate_closed_loop_state("检测到板卡复位重启")
+                elif not self.bench_tab.is_running():
+                    self.bench_tab.invalidate_closed_loop_state("检测到固件对象字典参数修改")
             if sample.od_epoch > 0:
                 self._last_seen_epoch = sample.od_epoch
 
@@ -1354,6 +1375,7 @@ class MainWindow(QMainWindow):
         self.scope_tab.sync_telem_ui(group_id=0, div=-1)
         self._reboot_in_progress = True
         self.od_tab.prepare_for_reboot()
+        self.bench_tab.invalidate_closed_loop_state("检测到板卡软复位")
         self._last_studio_epoch = None
         self._last_seen_epoch = None
         self.statusBar().showMessage("⏳ 板卡正在软复位，等待重启并重新同步参数...")

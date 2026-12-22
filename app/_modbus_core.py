@@ -131,6 +131,13 @@ REG_SYS_OD_SCHEMA_HASH = 0xFE22  # RO HEX32: 外部 od_profile.json FNV-1a 32 �
 REG_SYS_CORE_VER       = 0xFE24  # RO U32: 电机控制内核版本号 (MTR_Core_GetVersion)
 SYS_REG_COUNT          = 38
 
+# SDK 可选物理基准与 PWM 刻度扩展区 (0xFE26..0xFE2A, RO, count=6 = 3×U32)
+REG_SYS_EXT_BASE       = 0xFE26
+REG_SYS_VBASE_MV       = 0xFE26  # RO U32: 基准相电压峰值 (mV)
+REG_SYS_IBASE_MA       = 0xFE28  # RO U32: 基准相电流峰值 (mA)
+REG_SYS_PWM_SCALE      = 0xFE2A  # RO U32: PWM 硬件刻度 ((PWMDeadtime_ns << 16) | PWMArr_ticks)
+SYS_EXT_REG_COUNT      = 6
+
 REG_OD_EPOCH           = REG_SYS_OD_EPOCH
 REG_NVM_STATE          = REG_SYS_NVM_STATE
 
@@ -248,6 +255,9 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_SYS_NVM_STATE,    "NVM_STATE",        0xFE, "NVMSTAT",  "RO", "NVM 状态字 (State / Dirty / LastResult)"),
     RegMeta(REG_SYS_OD_SCHEMA_HASH, "OD_SCHEMA_HASH",   0xFE, "HEX32",    "RO", "外部 od_profile.json 业务字典 FNV-1a 32 位契约指纹"),
     RegMeta(REG_SYS_CORE_VER,     "SYS_CORE_VER",     0xFE, "FWVER",    "RO", "电机控制内核版本号 (MTR_Core_GetVersion)"),
+    RegMeta(REG_SYS_VBASE_MV,     "SYS_VBASE_MV",     0xFE, "U32",      "RO", "基准相电压峰值 (mV, 可选扩展)"),
+    RegMeta(REG_SYS_IBASE_MA,     "SYS_IBASE_MA",     0xFE, "U32",      "RO", "基准相电流峰值 (mA, 可选扩展)"),
+    RegMeta(REG_SYS_PWM_SCALE,    "SYS_PWM_SCALE",    0xFE, "HEX32",    "RO", "PWM 硬件刻度 ((Deadtime_ns<<16)|Arr_ticks, 可选扩展)"),
 )
 
 REG_BY_ADDR: dict[int, RegMeta] = {r.addr: r for r in OD_REGS}

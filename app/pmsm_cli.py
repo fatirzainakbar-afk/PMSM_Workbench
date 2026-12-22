@@ -222,6 +222,7 @@ def _run_all_self_tests() -> int:
     import _bench_diag as bd
     import _od_profile as op
     import _ota_updater as ota
+    import _param_ident as pi
     import _telem_proto as tp
     import _transport as tr
 
@@ -232,6 +233,11 @@ def _run_all_self_tests() -> int:
     op.run_self_test()
     ota.run_self_test()
     print(tr.run_self_test())
+    ok_pi, msg_pi = pi.run_offline_self_test()
+    if not ok_pi:
+        print(f"[FAIL] 参数辨识引擎离线自检失败: {msg_pi}")
+        return 1
+    print(f"[PASS] 参数辨识引擎离线自检通过 ({msg_pi})")
     return 0
 
 

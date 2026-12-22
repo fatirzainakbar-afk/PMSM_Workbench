@@ -120,6 +120,13 @@ class UiCapabilities:
     has_adrc: bool
     telem_cmd_allowed: bool
 
+    # Tab 4 子页2：离线电机本体参数辨识与闭环参数合理性核验能力
+    avail_ident_elec: bool = False
+    avail_ident_rot: bool = False
+    avail_verify_cur: bool = False
+    avail_verify_spd: bool = False
+    has_fw_base_scale: bool = False
+
 
 @dataclass(frozen=True)
 class SessionCapabilities:
@@ -170,6 +177,7 @@ def resolve_session_capabilities(
         fw_has_phase_cur = bool(eff_ident.caps & bc.CAP_HW_PHASE_CUR)
         fw_has_temp = bool(eff_ident.caps & bc.CAP_HW_TEMP)
         fw_has_brake = bool(eff_ident.caps & bc.CAP_HW_BRAKE)
+        fw_has_fbk_angle = bool(eff_ident.caps & bc.CAP_FBK_ANGLE)
         supported_modes = tuple(
             k for k in all_modes if bool(eff_ident.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + k)))
         )
@@ -179,6 +187,7 @@ def resolve_session_capabilities(
         fw_has_phase_cur = True
         fw_has_temp = True
         fw_has_brake = True
+        fw_has_fbk_angle = True
         supported_modes = all_modes
         fw_has_vel_mode = True
         fw_has_vector_ctrl = True
@@ -275,6 +284,41 @@ def resolve_session_capabilities(
         sensor_type=sensor_type,
         has_adrc=fw_has_adrc,
         telem_cmd_allowed=cmd_ok and fw_has_data_telem,
+        avail_ident_elec=(
+            cmd_ok
+            and bool(links.data_connected)
+            and fw_has_data_telem
+            and has_bin32
+            and fw_has_phase_cur
+            and (6 in supported_modes)
+        ),
+        avail_ident_rot=(
+            cmd_ok
+            and bool(links.data_connected)
+            and fw_has_data_telem
+            and has_bin32
+            and fw_has_phase_cur
+            and fw_has_fbk_angle
+            and (4 in supported_modes)
+        ),
+        avail_verify_cur=(
+            cmd_ok
+            and bool(links.data_connected)
+            and fw_has_data_telem
+            and has_bin32
+            and fw_has_phase_cur
+            and (1 in supported_modes)
+        ),
+        avail_verify_spd=(
+            cmd_ok
+            and bool(links.data_connected)
+            and fw_has_data_telem
+            and has_bin32
+            and fw_has_phase_cur
+            and fw_has_fbk_angle
+            and (2 in supported_modes)
+        ),
+        has_fw_base_scale=bool(eff_ident is not None and eff_ident.has_base_scale),
     )
 
     return SessionCapabilities(links=links, identity=eff_ident, engine=engine, ui=ui)

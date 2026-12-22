@@ -164,6 +164,18 @@ class SpeedStepResponseExperiment(BaseExperiment):
         )
         return {"run_s": rec_run, "stop_s": rec_stop}, reason
 
+    def check_support(
+        self,
+        caps: Any,
+        profile: Any = None,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        _ = (profile, params)
+        if caps is not None and bool(getattr(caps.links, "cmd_connected", False)) and caps.identity is not None:
+            if 2 not in getattr(caps.ui, "supported_ctrl_modes", (2,)):
+                return False, "当前固件未启用速度闭环模式 (MODE_VELOCITY)"
+        return True, ""
+
     def validate_params(self, params: dict[str, Any]) -> tuple[bool, str]:
         speeds = params.get("speeds") or []
         if not speeds:
@@ -274,8 +286,9 @@ class SpeedStepResponseExperiment(BaseExperiment):
                     time.sleep(0.35)
         finally:
             ctx.safe_stop()
-            # 还原入口模式与停机策略（若入口快照可读）
-            if isinstance(entry_snap.get("stop_mode"), int):
-                ctx.modbus.write_u32(tc.REG_STOP_MODE, int(entry_snap["stop_mode"]))
-            if isinstance(entry_snap.get("ctrl_mode"), int):
-                ctx.modbus.write_u32(tc.REG_CTRL_MODE, int(entry_snap["ctrl_mode"]))
+            # 仅在通信仍在线时还原入口模式与停机策略，失联态由宿主 recover_after_failure 统一快速收口
+            if ctx.modbus.is_connected():
+                if isinstance(entry_snap.get("stop_mode"), int):
+                    ctx.modbus.write_u32(tc.REG_STOP_MODE, int(entry_snap["stop_mode"]))
+                if isinstance(entry_snap.get("ctrl_mode"), int):
+                    ctx.modbus.write_u32(tc.REG_CTRL_MODE, int(entry_snap["ctrl_mode"]))

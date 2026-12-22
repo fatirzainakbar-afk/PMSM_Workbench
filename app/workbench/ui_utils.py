@@ -26,9 +26,9 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
-from PySide6.QtGui import QFocusEvent, QFontMetrics, QKeyEvent
-from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QDoubleSpinBox, QSlider, QWidget
+from PySide6.QtCore import QEvent, QLocale, QObject, Qt, Signal
+from PySide6.QtGui import QFocusEvent, QFontMetrics, QInputMethodEvent, QKeyEvent
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QDoubleSpinBox, QLineEdit, QSlider, QWidget
 
 _TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
 if _TOOLS_DIR not in sys.path:
@@ -144,17 +144,147 @@ def fit_combo_popup_width(combo: QComboBox) -> None:
         view.setMinimumWidth(needed)
 
 
+_SPIN_IME_CHAR_MAP = str.maketrans(
+    {
+        "。": ".",
+        "．": ".",
+        "、": ".",
+        "，": ".",
+        "－": "-",
+        "—": "-",
+        "＋": "+",
+        "０": "0",
+        "１": "1",
+        "２": "2",
+        "３": "3",
+        "４": "4",
+        "５": "5",
+        "６": "6",
+        "７": "7",
+        "８": "8",
+        "９": "9",
+    }
+)
+
+
+def _apply_spinbox_decimal_key(le: QLineEdit, sp: QDoubleSpinBox) -> bool:
+    """在 QDoubleSpinBox 内统一处理小数点输入（兼容中文输入法句号、小键盘小数点与已有 .0 覆盖）。"""
+    if le.isReadOnly() or (not sp.isEnabled()) or sp.decimals() <= 0:
+        return False
+    dec_ch = sp.locale().decimalPoint() or "."
+    txt = le.text()
+    sel_start = le.selectionStart()
+    sel_len = len(le.selectedText()) if sel_start >= 0 else 0
+    rem = (txt[:sel_start] + txt[sel_start + sel_len :]) if sel_len > 0 else txt
+    if (dec_ch in rem or "." in rem) and sel_len == 0:
+        dot_idx = txt.find(dec_ch)
+        if dot_idx < 0:
+            dot_idx = txt.find(".")
+        if dot_idx >= 0:
+            end_num = max(dot_idx + 1, len(txt) - len(sp.suffix()))
+            le.setSelection(dot_idx + 1, max(0, end_num - (dot_idx + 1)))
+            return True
+
+    kp = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Period, Qt.KeyboardModifier.NoModifier, dec_ch)
+    kr = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Period, Qt.KeyboardModifier.NoModifier, dec_ch)
+    QApplication.sendEvent(le, kp)
+    QApplication.sendEvent(le, kr)
+    return True
+
+
 class NoWheelFilter(QObject):
     """全局事件过滤器：
     1. 拦截所有下拉框、数值框与滑块的滚轮事件，防止 macOS 触控板误触改参/发令；
-    2. 在任意 QComboBox 展开下拉弹窗前自动按内容测算弹窗最小宽度，架构级杜绝文字截断。
+    2. 在任意 QComboBox 展开下拉弹窗前自动按内容测算弹窗最小宽度，架构级杜绝文字截断；
+    3. 统一归一化所有 QDoubleSpinBox 在中文输入法下的全角句号/数字 (`。`/`．`/`０-９`) 与小数位覆盖体验。
     """
 
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._synth_active = False
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if self._synth_active:
+            return False
         etype = event.type()
         if etype == QEvent.Type.Wheel and isinstance(watched, (QComboBox, QAbstractSpinBox, QSlider)):
             event.ignore()
             return True
+
+        if isinstance(watched, QLineEdit):
+            parent_sp = watched.parent()
+            if isinstance(parent_sp, QDoubleSpinBox):
+                if etype == QEvent.Type.FocusIn:
+                    if parent_sp.locale().decimalPoint() != ".":
+                        parent_sp.setLocale(QLocale.c())
+                    hints = watched.inputMethodHints()
+                    want_hints = hints | Qt.InputMethodHint.ImhFormattedNumbersOnly | Qt.InputMethodHint.ImhPreferLatin
+                    if hints != want_hints:
+                        watched.setInputMethodHints(want_hints)
+                        im = QApplication.inputMethod()
+                        if im is not None:
+                            im.update(Qt.InputMethodQuery.ImQueryAll)
+                elif etype == QEvent.Type.InputMethod and isinstance(event, QInputMethodEvent):
+                    commit = event.commitString()
+                    if commit:
+                        norm = commit.translate(_SPIN_IME_CHAR_MAP)
+                        if norm != commit:
+                            self._synth_active = True
+                            try:
+                                QApplication.sendEvent(watched, QInputMethodEvent())
+                                for ch in norm:
+                                    if ch == ".":
+                                        _apply_spinbox_decimal_key(watched, parent_sp)
+                                    else:
+                                        kp = QKeyEvent(QEvent.Type.KeyPress, 0, Qt.KeyboardModifier.NoModifier, ch)
+                                        kr = QKeyEvent(QEvent.Type.KeyRelease, 0, Qt.KeyboardModifier.NoModifier, ch)
+                                        QApplication.sendEvent(watched, kp)
+                                        QApplication.sendEvent(watched, kr)
+                            finally:
+                                self._synth_active = False
+                            event.accept()
+                            return True
+                elif etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                    t_ch = event.text()
+                    is_keypad_dec = bool(event.modifiers() & Qt.KeyboardModifier.KeypadModifier) and event.key() in (
+                        Qt.Key.Key_Period,
+                        Qt.Key.Key_Comma,
+                    )
+                    if t_ch in ("。", "．", "、", "，") or is_keypad_dec:
+                        self._synth_active = True
+                        try:
+                            _apply_spinbox_decimal_key(watched, parent_sp)
+                        finally:
+                            self._synth_active = False
+                        event.accept()
+                        return True
+                    if t_ch == "." or event.key() == Qt.Key.Key_Period:
+                        txt = watched.text()
+                        sel_start = watched.selectionStart()
+                        sel_len = len(watched.selectedText()) if sel_start >= 0 else 0
+                        rem = (txt[:sel_start] + txt[sel_start + sel_len :]) if sel_len > 0 else txt
+                        if "." in rem and sel_len == 0:
+                            self._synth_active = True
+                            try:
+                                _apply_spinbox_decimal_key(watched, parent_sp)
+                            finally:
+                                self._synth_active = False
+                            event.accept()
+                            return True
+                    if t_ch and t_ch.translate(_SPIN_IME_CHAR_MAP) != t_ch:
+                        norm_k = t_ch.translate(_SPIN_IME_CHAR_MAP)
+                        self._synth_active = True
+                        try:
+                            for ch in norm_k:
+                                kp = QKeyEvent(QEvent.Type.KeyPress, 0, Qt.KeyboardModifier.NoModifier, ch)
+                                kr = QKeyEvent(QEvent.Type.KeyRelease, 0, Qt.KeyboardModifier.NoModifier, ch)
+                                QApplication.sendEvent(watched, kp)
+                                QApplication.sendEvent(watched, kr)
+                        finally:
+                            self._synth_active = False
+                        event.accept()
+                        return True
+
         if isinstance(watched, QComboBox) and etype in (
             QEvent.Type.MouseButtonPress,
             QEvent.Type.KeyPress,
@@ -322,6 +452,91 @@ class EnterCommitSpinBox(QDoubleSpinBox):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class ManualNumberEdit(QLineEdit):
+    """用于固件缺失物理基准时的手动必填数值框（空态不预填假默认值，未填时标红警示，兼容中文输入法句号）。"""
+
+    valueChanged = Signal(float)
+
+    def __init__(
+        self,
+        *,
+        min_val: float,
+        max_val: float,
+        placeholder: str = "待填入",
+        is_int: bool = False,
+        width: int = 80,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._min_val = float(min_val)
+        self._max_val = float(max_val)
+        self._is_int = bool(is_int)
+        self._normalizing = False
+        self.setPlaceholderText(placeholder)
+        self.setMaximumWidth(width)
+        self.setInputMethodHints(
+            Qt.InputMethodHint.ImhFormattedNumbersOnly | Qt.InputMethodHint.ImhPreferLatin
+        )
+        self.textChanged.connect(self._on_raw_text_changed)
+
+    def _on_raw_text_changed(self, txt: str) -> None:
+        if self._normalizing:
+            return
+        norm = txt.translate(_SPIN_IME_CHAR_MAP)
+        if norm != txt:
+            pos = self.cursorPosition()
+            self._normalizing = True
+            self.setText(norm)
+            self.setCursorPosition(min(pos, len(norm)))
+            self._normalizing = False
+        self.valueChanged.emit(self.value())
+
+    def _try_parse(self) -> float | None:
+        raw = self.text().strip().translate(_SPIN_IME_CHAR_MAP)
+        if not raw:
+            return None
+        try:
+            v = float(int(raw)) if self._is_int else float(raw)
+        except ValueError:
+            return None
+        if (not (self._min_val <= v <= self._max_val)) or (v != v):
+            return None
+        return v
+
+    def has_valid_value(self) -> bool:
+        return self._try_parse() is not None
+
+    def value(self) -> float:
+        v = self._try_parse()
+        return float(v) if v is not None else 0.0
+
+    def int_value(self) -> int:
+        v = self._try_parse()
+        return int(round(v)) if v is not None else 0
+
+    def setValue(self, val: float | int) -> None:
+        fv = float(val)
+        if fv < self._min_val or fv > self._max_val:
+            self.setText("")
+            return
+        self.setText(str(int(round(fv))) if self._is_int else f"{fv:g}")
+
+    def clear_value(self) -> None:
+        self.setText("")
+
+    def apply_alert_style(self, t: Any, *, missing: bool) -> None:
+        if missing:
+            self.setStyleSheet(
+                f"QLineEdit {{ border: 2px solid {t.err_border}; background-color: {t.err_bg}; "
+                f"color: {t.text_primary}; font-weight: 700; border-radius: 4px; padding: 2px 6px; }}"
+            )
+        else:
+            self.setStyleSheet(
+                f"QLineEdit {{ border: 1px solid {t.ok_border}; background-color: {t.bg_input}; "
+                f"color: {t.text_primary}; font-weight: 600; border-radius: 4px; padding: 2px 6px; }}"
+            )
 
 
 class DeviceBoundSpinBox(EnterCommitSpinBox):

@@ -325,16 +325,16 @@ TELEM_SCHEMAS: dict[int, TelemSchema] = {
         "bin32",
         "12 通道 ADRC/Hall 同步与电流电压全貌 (32 B 定点 + seq + flags + CRC16)",
         (
-            FieldSpec("spd_ref", "PU", "i16", "q15"),
-            FieldSpec("spd_meas", "PU", "i16", "q15"),
-            FieldSpec("spd_obs", "PU", "i16", "q15"),
-            FieldSpec("spd_dist_obs", "PU", "i16", "q15"),
-            FieldSpec("iq_ref", "PU", "i16", "q15"),
-            FieldSpec("iq_obs", "PU", "i16", "q15"),
-            FieldSpec("iq_fbk", "PU", "i16", "q15"),
-            FieldSpec("id_fbk", "PU", "i16", "q15"),
-            FieldSpec("uq_ref", "PU", "i16", "q15"),
-            FieldSpec("ud_ref", "PU", "i16", "q15"),
+            FieldSpec("spd_ref", "PU", "i16", "q14"),
+            FieldSpec("spd_meas", "PU", "i16", "q14"),
+            FieldSpec("spd_obs", "PU", "i16", "q14"),
+            FieldSpec("spd_dist_obs", "PU", "i16", "q14"),
+            FieldSpec("iq_ref", "PU", "i16", "q14"),
+            FieldSpec("iq_obs", "PU", "i16", "q14"),
+            FieldSpec("iq_fbk", "PU", "i16", "q14"),
+            FieldSpec("id_fbk", "PU", "i16", "q14"),
+            FieldSpec("uq_ref", "PU", "i16", "q14"),
+            FieldSpec("ud_ref", "PU", "i16", "q14"),
             FieldSpec("vbus", "PU", "u16", "q14"),
             FieldSpec("elec_angle", "deg", "u16", "angle_deg"),
         ),
@@ -353,11 +353,11 @@ TELEM_SCHEMAS: dict[int, TelemSchema] = {
             FieldSpec("step_elapsed", "ticks", "u32", "raw"),
             FieldSpec("elec_angle", "deg", "u16", "angle_deg"),
             FieldSpec("mech_angle", "deg", "u16", "angle_deg"),
-            FieldSpec("spd_meas", "PU", "i16", "q15"),
-            FieldSpec("spd_obs", "PU", "i16", "q15"),
-            FieldSpec("spd_dist_obs", "PU", "i16", "q15"),
-            FieldSpec("iq_ref", "PU", "i16", "q15"),
-            FieldSpec("iq_fbk", "PU", "i16", "q15"),
+            FieldSpec("spd_meas", "PU", "i16", "q14"),
+            FieldSpec("spd_obs", "PU", "i16", "q14"),
+            FieldSpec("spd_dist_obs", "PU", "i16", "q14"),
+            FieldSpec("iq_ref", "PU", "i16", "q14"),
+            FieldSpec("iq_fbk", "PU", "i16", "q14"),
             FieldSpec("hall_logical", "idx", "u8", "raw"),
             FieldSpec("hall_dir", "sign", "i8", "raw"),
         ),
@@ -372,15 +372,15 @@ TELEM_SCHEMAS: dict[int, TelemSchema] = {
         "bin32",
         "12 通道内环与逆变器全貌 (Ia/Ib/Ic + Id/Iq Ref/Fbk + Ud/Uq + PWM_A/B/C)",
         (
-            FieldSpec("ia_fbk", "PU", "i16", "q15"),
-            FieldSpec("ib_fbk", "PU", "i16", "q15"),
-            FieldSpec("ic_fbk", "PU", "i16", "q15"),
-            FieldSpec("id_ref", "PU", "i16", "q15"),
-            FieldSpec("id_fbk", "PU", "i16", "q15"),
-            FieldSpec("iq_ref", "PU", "i16", "q15"),
-            FieldSpec("iq_fbk", "PU", "i16", "q15"),
-            FieldSpec("ud_ref", "PU", "i16", "q15"),
-            FieldSpec("uq_ref", "PU", "i16", "q15"),
+            FieldSpec("ia_fbk", "PU", "i16", "q14"),
+            FieldSpec("ib_fbk", "PU", "i16", "q14"),
+            FieldSpec("ic_fbk", "PU", "i16", "q14"),
+            FieldSpec("id_ref", "PU", "i16", "q14"),
+            FieldSpec("id_fbk", "PU", "i16", "q14"),
+            FieldSpec("iq_ref", "PU", "i16", "q14"),
+            FieldSpec("iq_fbk", "PU", "i16", "q14"),
+            FieldSpec("ud_ref", "PU", "i16", "q14"),
+            FieldSpec("uq_ref", "PU", "i16", "q14"),
             FieldSpec("pwm_a", "ticks", "u16", "raw"),
             FieldSpec("pwm_b", "ticks", "u16", "raw"),
             FieldSpec("pwm_c", "ticks", "u16", "raw"),
@@ -441,16 +441,16 @@ _SCHEMA_16_CTRL = TelemSchema(
     "bin32",
     "12 通道速度/电流/电压/母线/电角控制全貌 (32 B 定点 + seq + flags + CRC16)",
     (
-        FieldSpec("spd_ref", "PU", "i16", "q15"),
-        FieldSpec("spd_meas", "PU", "i16", "q15"),
-        FieldSpec("spd_filt", "PU", "i16", "q15"),
-        FieldSpec("rsv0", "PU", "i16", "q15"),
-        FieldSpec("iq_ref", "PU", "i16", "q15"),
-        FieldSpec("iq_ref_dup", "PU", "i16", "q15"),
-        FieldSpec("iq_fbk", "PU", "i16", "q15"),
-        FieldSpec("id_fbk", "PU", "i16", "q15"),
-        FieldSpec("uq_ref", "PU", "i16", "q15"),
-        FieldSpec("ud_ref", "PU", "i16", "q15"),
+        FieldSpec("spd_ref", "PU", "i16", "q14"),
+        FieldSpec("spd_meas", "PU", "i16", "q14"),
+        FieldSpec("spd_filt", "PU", "i16", "q14"),
+        FieldSpec("rsv0", "PU", "i16", "q14"),
+        FieldSpec("iq_ref", "PU", "i16", "q14"),
+        FieldSpec("iq_ref_dup", "PU", "i16", "q14"),
+        FieldSpec("iq_fbk", "PU", "i16", "q14"),
+        FieldSpec("id_fbk", "PU", "i16", "q14"),
+        FieldSpec("uq_ref", "PU", "i16", "q14"),
+        FieldSpec("ud_ref", "PU", "i16", "q14"),
         FieldSpec("vbus", "PU", "u16", "q14"),
         FieldSpec("elec_angle", "deg", "u16", "angle_deg"),
     ),
@@ -913,16 +913,16 @@ def self_test() -> str:
     _, r0, c0 = rx.start_recording("test")
 
     f_vals = (
-        int(round(0.30 * Q15_SCALE)),    # spd_ref
-        int(round(0.29 * Q15_SCALE)),    # spd_meas
-        int(round(0.295 * Q15_SCALE)),   # spd_obs
-        int(round(-0.005 * Q15_SCALE)),  # spd_dist_obs
-        int(round(0.02 * Q15_SCALE)),    # iq_ref
-        int(round(0.018 * Q15_SCALE)),   # iq_obs
-        int(round(0.019 * Q15_SCALE)),   # iq_fbk
-        int(round(0.001 * Q15_SCALE)),   # id_fbk
-        int(round(0.25 * Q15_SCALE)),    # uq_ref
-        int(round(-0.02 * Q15_SCALE)),   # ud_ref
+        int(round(1.00 * Q14_SCALE)),    # spd_ref (exact +1.0 PU)
+        int(round(1.15 * Q14_SCALE)),    # spd_meas (> +1.0 PU overshoot preserved!)
+        int(round(-1.12 * Q14_SCALE)),   # spd_obs (< -1.0 PU overshoot preserved!)
+        int(round(-0.005 * Q14_SCALE)),  # spd_dist_obs
+        int(round(0.02 * Q14_SCALE)),    # iq_ref
+        int(round(0.018 * Q14_SCALE)),   # iq_obs
+        int(round(0.019 * Q14_SCALE)),   # iq_fbk
+        int(round(0.001 * Q14_SCALE)),   # id_fbk
+        int(round(0.25 * Q14_SCALE)),    # uq_ref
+        int(round(-0.02 * Q14_SCALE)),   # ud_ref
         int(round(1.74 * Q14_SCALE)),    # vbus
         0x55AA,                          # elec_angle -> bytes AA 55 embedded in payload!
     )
@@ -957,7 +957,9 @@ def self_test() -> str:
     assert list(cols["hall_raw"]) == [4, 6, 2, 3]
     assert list(cols["new_edge"]) == [1, 0, 0, 1]
     assert list(cols["spd_valid"]) == [1, 1, 1, 1]
-    assert abs(cols["spd_ref_PU"][0] - 0.30) < 1e-4
+    assert abs(cols["spd_ref_PU"][0] - 1.00) < 1e-6
+    assert abs(cols["spd_meas_PU"][0] - 1.15) < 2e-4
+    assert abs(cols["spd_obs_PU"][0] - (-1.12)) < 2e-4
     assert abs(cols["vbus_PU"][0] - 1.74) < 2e-4
     assert abs(cols["elec_angle_deg"][0] - (0x55AA * TICKS_TO_DEG)) < 1e-4
 

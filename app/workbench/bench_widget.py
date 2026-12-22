@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime
+import math
 from pathlib import Path
 import sys
 import threading
@@ -19,7 +20,7 @@ import traceback
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QTextCursor
+from PySide6.QtGui import QColor, QFont, QShowEvent, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -33,8 +34,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
-    QSpinBox,
     QSplitter,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -46,9 +47,12 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 import _bench_comm as bc  # noqa: E402
+from workbench.capabilities import SessionCapabilities  # noqa: E402
 from workbench.comm_hub import ModbusService  # noqa: E402
+from workbench.live_engine import LiveTelemetryEngine  # noqa: E402
+from workbench.param_ident_widget import ParamIdentWidget  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
-from workbench.ui_utils import ThreadStdoutRouter  # noqa: E402
+from workbench.ui_utils import ManualNumberEdit, ThreadStdoutRouter  # noqa: E402
 
 
 # =============================================================================
@@ -68,7 +72,7 @@ _PRESET_ITEMS: tuple[tuple[str, str, str], ...] = (
 class _QtBenchUIAdapter:
     """将 _bench_suite.BenchRunner 的阻塞询问与进度回调安全桥接到 Qt 主线程。"""
 
-    def __init__(self, widget: BenchWidget) -> None:
+    def __init__(self, widget: _BenchSuitePane) -> None:
         self._w = widget
         self._abort_evt = threading.Event()
         self._abort_reason = "用户触发急停/中止"
@@ -146,13 +150,14 @@ class _QtBenchUIAdapter:
 
 
 # =============================================================================
-# Tab 4 主控件: BenchWidget
+# Tab 4 子视图 1: _BenchSuitePane（台架标定与分级功能验收）
 # =============================================================================
-class BenchWidget(QWidget):
+class _BenchSuitePane(QWidget):
     """台架标定与分级功能验收面板（默认单口 CMD，直接驱动 `_bench_suite.BenchRunner`）。"""
 
     sig_status = Signal(str)
     sig_finished = Signal(bool, str)  # all_ok, summary
+    sig_running_changed = Signal(bool)
 
     # 内部工作线程 → UI 线程信号
     sig_log = Signal(str)
@@ -169,6 +174,9 @@ class BenchWidget(QWidget):
         super().__init__(parent)
         self._modbus = modbus
         self._cmd_linked = False
+        self._ident: bc.SysIdentity | None = None
+        self._manual_pp_board_key: tuple[int, int] | None = None
+        self._prompted_pp_board_key: tuple[int, int] | None = None
         self._running = False
         self._worker: threading.Thread | None = None
         self._adapter: _QtBenchUIAdapter | None = None
@@ -204,12 +212,108 @@ class BenchWidget(QWidget):
 
     def set_cmd_linked(self, linked: bool) -> None:
         self._cmd_linked = linked
+        if not linked:
+            self._prompted_pp_board_key = None
+        self._refresh_fw_info_banner()
         self._refresh_action_buttons()
 
     def apply_identity(self, ident: bc.SysIdentity | None) -> None:
-        """依据 0xFE00 系统自描述块自动同步电机极对数等台架默认参数。"""
-        if ident is not None and ident.pole_pairs > 0:
-            self.sp_pole_pairs.setValue(int(ident.pole_pairs))
+        """依据 0xFE00 系统自描述块展示单行只读参数；仅当固件未提供极对数时标红提示手动填入。"""
+        self._ident = ident
+        if ident is not None:
+            board_key = (int(ident.board_tag), int(ident.uid32))
+            if ident.pole_pairs > 0:
+                self.ed_manual_pp.blockSignals(True)
+                self.ed_manual_pp.clear_value()
+                self.ed_manual_pp.blockSignals(False)
+                self._manual_pp_board_key = board_key
+                self._prompted_pp_board_key = None
+            elif self._manual_pp_board_key != board_key:
+                self.ed_manual_pp.blockSignals(True)
+                self.ed_manual_pp.clear_value()
+                self.ed_manual_pp.blockSignals(False)
+                self._manual_pp_board_key = board_key
+                self._prompted_pp_board_key = None
+        self._refresh_fw_info_banner()
+        QTimer.singleShot(0, self._maybe_prompt_missing_pp)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._maybe_prompt_missing_pp)
+
+    def _effective_pole_pairs(self) -> int:
+        if self._ident is not None and self._ident.pole_pairs > 0:
+            return int(self._ident.pole_pairs)
+        return self.ed_manual_pp.int_value() if self.ed_manual_pp.has_valid_value() else 0
+
+    def _maybe_prompt_missing_pp(self) -> None:
+        if not self.isVisible() or (not self._cmd_linked) or self._ident is None:
+            return
+        if self._ident.pole_pairs > 0 or self.ed_manual_pp.has_valid_value():
+            return
+        board_key = (int(self._ident.board_tag), int(self._ident.uid32))
+        if self._prompted_pp_board_key == board_key:
+            return
+        self._prompted_pp_board_key = board_key
+        QMessageBox.warning(
+            self,
+            "未从固件读到电机极对数",
+            "当前固件未通过 0xFE16 提供电机转子极对数 p。\n\n"
+            "已在页面顶部参数栏标红提示，请手动填入电机极对数后再执行传感器标定与动态验收。",
+        )
+        self.ed_manual_pp.setFocus()
+        self.ed_manual_pp.selectAll()
+
+    def _refresh_fw_info_banner(self) -> None:
+        t = current_theme()
+        if (not self._cmd_linked) or self._ident is None:
+            self.manual_pp_box.setVisible(False)
+            self.fw_info_frame.setStyleSheet("")
+            self.lbl_fw_info.setStyleSheet(f"color:{t.text_secondary}; font-size:11.5px;")
+            self.lbl_fw_info.setText("固件物理参数: 未连接板卡（连接 CMD 后自动从固件自描述区读取）")
+            return
+
+        ident = self._ident
+        scale_extra = ""
+        if ident.has_base_scale:
+            dt_txt = f" | 硬件死区 {ident.pwm_deadtime_ns} ns" if ident.pwm_deadtime_ns > 0 else ""
+            scale_extra = (
+                f" | 额定母压 ≈ {ident.vbase_v * math.sqrt(3.0):.2f} V (相电压量程 {ident.vbase_v:.2f} V)"
+                f" | 相电流量程 {ident.ibase_a:.2f} A{dt_txt}"
+            )
+
+        if ident.pole_pairs > 0:
+            self.manual_pp_box.setVisible(False)
+            self.fw_info_frame.setStyleSheet("")
+            self.lbl_fw_info.setStyleSheet(f"color:{t.text_secondary}; font-size:11.5px;")
+            self.lbl_fw_info.setText(
+                f"固件物理参数 (固件自描述): 控制频率 {ident.foc_freq_hz} Hz | 极对数 p = {ident.pole_pairs} | "
+                f"转速量程 {ident.spd_base_rpm} rpm{scale_extra}"
+            )
+            return
+
+        self.manual_pp_box.setVisible(True)
+        missing_pp = not self.ed_manual_pp.has_valid_value()
+        self.lbl_manual_pp.setStyleSheet(
+            f"color:{t.err_fg if missing_pp else t.text_primary}; font-weight:700; font-size:11.5px; border:none;"
+        )
+        self.ed_manual_pp.apply_alert_style(t, missing=missing_pp)
+        if missing_pp:
+            self.fw_info_frame.setStyleSheet(
+                f"QFrame#BenchFwInfoFrame {{ background-color:{t.err_bg}; border:2px solid {t.err_border}; border-radius:6px; }}"
+            )
+            self.lbl_fw_info.setStyleSheet(f"color:{t.err_fg}; font-size:11.5px; font-weight:700; border:none;")
+            self.lbl_fw_info.setText(
+                f"⚠ 固件未提供 [极对数 p]：请在右侧标红框手动填入！（已读固件: 控制频率 {ident.foc_freq_hz} Hz | "
+                f"转速量程 {ident.spd_base_rpm} rpm{scale_extra}）"
+            )
+        else:
+            self.fw_info_frame.setStyleSheet("")
+            self.lbl_fw_info.setStyleSheet(f"color:{t.text_secondary}; font-size:11.5px;")
+            self.lbl_fw_info.setText(
+                f"固件物理参数 (已手动补齐): 控制频率 {ident.foc_freq_hz} Hz | 极对数 p = {self.ed_manual_pp.int_value()} | "
+                f"转速量程 {ident.spd_base_rpm} rpm{scale_extra}"
+            )
 
     def abort_running(self, reason: str = "用户触发急停/中止") -> None:
         if not self._running:
@@ -281,6 +385,36 @@ class BenchWidget(QWidget):
         top.addWidget(self.btn_export)
         root.addLayout(top)
 
+        # --- 1b. 固件物理参数单行展示条（固件已提供极对数时纯只读展示；缺失时标红显示手动输入框）---
+        self.fw_info_frame = QFrame()
+        self.fw_info_frame.setObjectName("BenchFwInfoFrame")
+        self.fw_info_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        flay = QHBoxLayout(self.fw_info_frame)
+        flay.setContentsMargins(8, 4, 8, 4)
+        flay.setSpacing(10)
+        self.lbl_fw_info = QLabel("固件物理参数: 未连接板卡（连接 CMD 后自动从固件自描述区读取）")
+        flay.addWidget(self.lbl_fw_info, 1)
+
+        self.manual_pp_box = QWidget()
+        pplay = QHBoxLayout(self.manual_pp_box)
+        pplay.setContentsMargins(0, 0, 0, 0)
+        pplay.setSpacing(6)
+        self.lbl_manual_pp = QLabel("极对数 p:")
+        self.ed_manual_pp = ManualNumberEdit(
+            min_val=1.0,
+            max_val=128.0,
+            placeholder="待填入",
+            is_int=True,
+            width=64,
+        )
+        self.ed_manual_pp.setToolTip("固件未提供 0xFE16 时必填：电机转子极对数 p")
+        self.ed_manual_pp.valueChanged.connect(lambda _v: self._refresh_fw_info_banner())
+        pplay.addWidget(self.lbl_manual_pp)
+        pplay.addWidget(self.ed_manual_pp)
+        self.manual_pp_box.setVisible(False)
+        flay.addWidget(self.manual_pp_box)
+        root.addWidget(self.fw_info_frame)
+
         # --- 2. 可折叠安全激励参数条 ---
         self.params_frame = QFrame()
         self.params_frame.setFrameShape(QFrame.Shape.StyledPanel)
@@ -309,14 +443,6 @@ class BenchWidget(QWidget):
         play.addWidget(QLabel("速度闭环 Vel(PU):"))
         self.sp_vel_pu = _dspin(0.05, 0.60, 0.20, 0.05, 2)
         play.addWidget(self.sp_vel_pu)
-
-        play.addWidget(QLabel("极对数 pp:"))
-        self.sp_pole_pairs = QSpinBox()
-        self.sp_pole_pairs.setRange(0, 64)
-        self.sp_pole_pairs.setValue(7)
-        self.sp_pole_pairs.setMaximumWidth(58)
-        self.sp_pole_pairs.setToolTip("默认随 0xFE00 极对数自动同步；填 0 跳过电/机比核验")
-        play.addWidget(self.sp_pole_pairs)
 
         play.addWidget(QLabel("超速护栏(PU):"))
         self.sp_spd_guard = _dspin(0.20, 1.20, 0.60, 0.05, 2)
@@ -463,6 +589,7 @@ class BenchWidget(QWidget):
         )
         self.lbl_passive_hint.setStyleSheet(f"font-weight:700; color:{t.info_fg}; border:none;")
         self._style_gate_bar(self._gate_is_motion)
+        self._refresh_fw_info_banner()
         # 重绘已有用例状态颜色
         for r in self._results:
             row = self._row_by_case.get(r.case_id)
@@ -488,6 +615,7 @@ class BenchWidget(QWidget):
         self.cb_preset.setEnabled(not self._running)
         self.ed_custom.setEnabled(not self._running)
         self.params_frame.setEnabled(not self._running)
+        self.manual_pp_box.setEnabled(not self._running)
 
     def _on_preset_changed(self) -> None:
         key = str(self.cb_preset.currentData() or "static")
@@ -521,11 +649,23 @@ class BenchWidget(QWidget):
             QMessageBox.warning(self, "分组参数错误", str(exc))
             return
 
+        pp_val = self._effective_pole_pairs()
+        need_pp_groups = {"passive", "openloop", "calib", "torque", "closedloop"}
+        if pp_val <= 0 and any(g in need_pp_groups for g in groups):
+            err_msg = "固件未提供电机极对数 p (0xFE16)，请先在顶部标红输入框手动填入极对数后再启动标定与验收。"
+            self.lbl_stage_badge.setText(f"⚠ {err_msg}")
+            self.sig_status.emit(f"⚠ {err_msg}")
+            if self.isVisible():
+                QMessageBox.warning(self, "缺少电机极对数参数", err_msg)
+            self.ed_manual_pp.setFocus()
+            self.ed_manual_pp.selectAll()
+            return
+
         args = bs.make_default_args(
             u_open=self.sp_u_open.value(),
             iq_test=self.sp_iq_test.value(),
             vel_pu=self.sp_vel_pu.value(),
-            pole_pairs=self.sp_pole_pairs.value(),
+            pole_pairs=pp_val,
             spd_guard=self.sp_spd_guard.value(),
             iq_guard=self.sp_iq_guard.value(),
         )
@@ -533,6 +673,7 @@ class BenchWidget(QWidget):
         # 清空上轮 UI 状态
         self._running = True
         self._modbus.experiment_active = True
+        self.sig_running_changed.emit(True)
         self._row_by_case.clear()
         self._results.clear()
         self._log_chunks.clear()
@@ -726,6 +867,7 @@ class BenchWidget(QWidget):
         self.lbl_gate_title.setText(f"{prefix}  {title}")
         self.lbl_gate_body.setText("\n".join(str(x) for x in lines))
         self._style_gate_bar(self._gate_is_motion)
+        self._refresh_fw_info_banner()
 
         for key, label in choices:
             btn = QPushButton(str(label))
@@ -752,6 +894,7 @@ class BenchWidget(QWidget):
         icon = "✓" if all_ok else "⚠"
         self.lbl_stage_badge.setText(f"{icon} 已完成: {summary_msg}")
         self._refresh_action_buttons()
+        self.sig_running_changed.emit(False)
         self.sig_status.emit(f"{icon} 台架验收结束: {summary_msg}")
         self.sig_finished.emit(all_ok, summary_msg)
 
@@ -784,3 +927,84 @@ class BenchWidget(QWidget):
             lines.append("\n=== 标定 C 宏汇总 ===\n" + macros + "\n")
         Path(fn).write_text("\n".join(lines), encoding="utf-8")
         self.sig_status.emit(f"✓ 已导出台架验收报告: {fn}")
+
+
+# =============================================================================
+# Tab 4 顶层双子视图容器: BenchWidget (台架标定与验收 | 电机参数辨识)
+# =============================================================================
+class BenchWidget(QWidget):
+    """Tab 4 统一宿主容器：拆分「台架标定与验收」与「电机参数辨识」两个子视图，共用安全门控与急停链路。"""
+
+    sig_status = Signal(str)
+    sig_finished = Signal(bool, str)
+    sig_running_changed = Signal(bool)
+
+    def __init__(
+        self,
+        modbus: ModbusService,
+        telem: LiveTelemetryEngine | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._modbus = modbus
+        self._telem = telem
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
+
+        self.sub_tabs = QTabWidget()
+        self.suite_pane = _BenchSuitePane(modbus, self)
+        self.ident_pane = ParamIdentWidget(modbus, telem, self)
+
+        self.sub_tabs.addTab(self.suite_pane, "台架标定与验收")
+        self.sub_tabs.addTab(self.ident_pane, "电机参数辨识")
+        root.addWidget(self.sub_tabs, 1)
+
+        self.suite_pane.sig_status.connect(self.sig_status.emit)
+        self.ident_pane.sig_status.connect(self.sig_status.emit)
+        self.suite_pane.sig_finished.connect(self.sig_finished.emit)
+        self.ident_pane.sig_finished.connect(self.sig_finished.emit)
+        self.suite_pane.sig_running_changed.connect(self._on_sub_running_changed)
+        self.ident_pane.sig_running_changed.connect(self._on_sub_running_changed)
+
+    def _on_sub_running_changed(self, _active: bool) -> None:
+        busy = self.is_running()
+        # 发波运行期间锁定另一非活跃子页签，避免并发争抢串口总线
+        active_idx = 0 if self.suite_pane.is_running() else (1 if self.ident_pane.is_running() else -1)
+        for idx in range(self.sub_tabs.count()):
+            self.sub_tabs.setTabEnabled(idx, (not busy) or (idx == active_idx))
+        self.sig_running_changed.emit(busy)
+
+    def is_running(self) -> bool:
+        return self.suite_pane.is_running() or self.ident_pane.is_running()
+
+    def set_cmd_linked(self, linked: bool) -> None:
+        self.suite_pane.set_cmd_linked(linked)
+        self.ident_pane.set_cmd_linked(linked)
+
+    def invalidate_closed_loop_state(self, reason: str) -> None:
+        self.ident_pane.invalidate_closed_loop_state(reason)
+
+    def apply_identity(self, ident: bc.SysIdentity | None) -> None:
+        self.suite_pane.apply_identity(ident)
+        self.ident_pane.apply_identity(ident)
+
+    def apply_capabilities(self, caps: SessionCapabilities) -> None:
+        if caps.identity is not None:
+            self.suite_pane.apply_identity(caps.identity)
+        self.ident_pane.apply_capabilities(caps)
+
+    def apply_theme(self, t: ThemeTokens) -> None:
+        self.suite_pane.apply_theme(t)
+        self.ident_pane.apply_theme(t)
+
+    def abort_running(self, reason: str = "用户触发急停/中止") -> None:
+        if self.suite_pane.is_running():
+            self.suite_pane.abort_running(reason)
+        if self.ident_pane.is_running():
+            self.ident_pane.abort_running(reason)
+
+    def wait_stop(self, timeout_ms: int = 2500) -> None:
+        self.suite_pane.wait_stop(timeout_ms)
+        self.ident_pane.wait_stop(timeout_ms)

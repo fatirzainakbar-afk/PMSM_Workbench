@@ -78,6 +78,11 @@
 | `0xFE22` | `OD_SCHEMA_HASH` | HEX32 | `od_profile.json` 的 32 位 FNV-1a 契约指纹（由 `pmsm_cli.py od-check --emit-schema` 生成；**填 `0` 表示跳过强指纹校验**，适合快速原型期） |
 | `0xFE24` | `SYS_CORE_VER` | VER32 | 底层控制算法/内核版本（可选，无独立内核可填 `0`） |
 
+> **可选物理基准扩展区（`0xFE26 ~ 0xFE2A`，单帧 `0x03 addr=0xFE26 count=6`）**：基础握手完成后，上位机会尝试读取以下 3 个可选只读扩展项用于物理量纲换算与离线参数辨识（未实现时直接按越界返回异常码 `0x02` 即可，不影响正常握手）：
+> - `0xFE26` (`SYS_VBASE_MV`, U32)：基准相电压峰值（mV，通常为 $V_{\mathrm{rated}} / \sqrt{3}$）；
+> - `0xFE28` (`SYS_IBASE_MA`, U32)：基准相电流峰值（mA）；
+> - `0xFE2A` (`SYS_PWM_SCALE`, U32)：PWM 硬件刻度打包 `(PWMDeadtime_ns << 16) | PWMArr_ticks`。
+
 ### 2.4 固定核心域 0（`0x0000 ~ 0x0018`, RO, 26 寄存器）
 
 上位机每 200 ms 单帧读取 `0x03 addr=0x0000 count=26` 刷新顶栏与状态机（不具备某项传感器时对应项直接返回 `0`）：

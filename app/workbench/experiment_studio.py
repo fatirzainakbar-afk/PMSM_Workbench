@@ -54,7 +54,7 @@ if _TOOLS_DIR not in sys.path:
 
 import _app_paths as ap  # noqa: E402
 import _telem_capture as tc  # noqa: E402
-from workbench.comm_hub import ModbusService  # noqa: E402
+from workbench.comm_hub import FailureRecoveryReport, ModbusService  # noqa: E402
 from workbench.experiments import BaseExperiment, ExperimentContext, MetricColumn, ParamSpec, discover_experiments  # noqa: E402
 from workbench.live_engine import LiveTelemetryEngine  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
@@ -67,7 +67,7 @@ class _PluginRunWorker(QThread):
     sig_log = Signal(str)
     sig_progress = Signal(int, int, str)
     sig_run_done = Signal(object)
-    sig_finished = Signal(str, object, str)  # out_dir, runs, fatal_error
+    sig_finished = Signal(str, object, str, object)  # out_dir, runs, fatal_error, recovery_report
 
     def __init__(
         self,
@@ -108,19 +108,40 @@ class _PluginRunWorker(QThread):
         )
 
         fatal_err = ""
+        abort_exc: tc.AbortRunError | None = None
+        user_clicked_stop = False
+        recovery: FailureRecoveryReport | None = None
         self._modbus.experiment_active = True
         try:
             self._exp.run(ctx, self._params)
+            if ctx.last_abort_error is not None and not fatal_err:
+                abort_exc = ctx.last_abort_error
+                fatal_err = str(abort_exc)
+                user_clicked_stop = self._abort_evt.is_set()
+                self.sig_log.emit(f"⏹ 实验中止: {fatal_err}")
         except tc.AbortRunError as exc:
+            abort_exc = exc
             fatal_err = str(exc)
+            user_clicked_stop = self._abort_evt.is_set()
             self.sig_log.emit(f"⏹ 实验中止: {fatal_err}")
         except Exception as exc:
             fatal_err = f"{type(exc).__name__}: {exc}"
             self.sig_log.emit(f"✖ 实验执行异常: {fatal_err}")
         finally:
-            if self._exp.requires_motion:
-                self._modbus.write_u32(tc.REG_RUN_CMD, 0)
-            self._modbus.experiment_active = False
+            if fatal_err and (not user_clicked_stop):
+                recovery = self._modbus.recover_after_failure(
+                    fatal_err,
+                    exc_code=(abort_exc.exc_code if abort_exc is not None else None),
+                    err_kind=(abort_exc.err_kind if abort_exc is not None else ""),
+                    telem=self._telem,
+                    requires_motion=self._exp.requires_motion,
+                    restore_entry=ctx.entry_restore_map or None,
+                )
+                self.sig_log.emit(f"🛡 善后收口 [{recovery.failure_kind}]: {recovery.user_title}")
+            else:
+                if self._exp.requires_motion:
+                    self._modbus.emergency_stop()
+                self._modbus.experiment_active = False
 
         meta = {
             "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -132,12 +153,13 @@ class _PluginRunWorker(QThread):
             "usb_port": self._telem.device,
             "firmware": tc._read_sdk_git_meta(),
             "fatal_error": fatal_err,
+            "failure_kind": recovery.failure_kind if recovery is not None else "",
             "runs": ctx.runs,
         }
         (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         self.sig_log.emit(f"✓ 批次归档完成: {out_dir / 'meta.json'}")
         self.sig_progress.emit(len(ctx.runs), max(1, len(ctx.runs)), "中止" if fatal_err else "完成")
-        self.sig_finished.emit(str(out_dir), ctx.runs, fatal_err)
+        self.sig_finished.emit(str(out_dir), ctx.runs, fatal_err, recovery)
 
 
 class ExperimentStudioWidget(QWidget):
@@ -172,6 +194,8 @@ class ExperimentStudioWidget(QWidget):
         self._last_out_dir = ""
         self._worker: _PluginRunWorker | None = None
         self._link_mask = LINK_NONE
+        self._caps: Any = None
+        self._profile: Any = None
         self._probe_req_id = 0
         self._prestart_pending = False
 
@@ -437,6 +461,10 @@ class ExperimentStudioWidget(QWidget):
         self.lbl_exp_summary.setText(exp.summary)
         self._rebuild_param_form(exp)
         self._rebuild_result_columns(exp)
+        self._refresh_support_gate()
+        sup_ok, _ = self._check_current_exp_support()
+        if not sup_ok:
+            return
         if self._modbus.is_connected() and not self.is_running():
             self.lbl_sys_hint.setText("已连接 CMD — 正在读取板卡参数...")
             self.probe_and_recommend(silent=True)
@@ -642,6 +670,9 @@ class ExperimentStudioWidget(QWidget):
         exp = self._current_exp
         if exp is None or exp.exp_id != exp_id:
             return
+        sup_ok, _ = self._check_current_exp_support()
+        if not sup_ok:
+            return
         rec, reason = exp.recommend_params(snap, cur_params)
         if rec:
             self.apply_params(rec)
@@ -651,22 +682,74 @@ class ExperimentStudioWidget(QWidget):
         else:
             self.lbl_sys_hint.setText("当前工况暂无需要自动推算的参数覆盖（可直接按表单启动）。")
 
-    def set_link_state(self, link_mask: int) -> None:
-        """由全局 LinkGate 驱动：按 CMD / DATA 建链状态精确门控推荐与启动按钮。"""
-        self._link_mask = int(link_mask)
+    def apply_capabilities(self, caps: Any, profile: Any = None) -> None:
+        """同步当前已连接板卡的能力快照与对象字典，前置置灰当前固件不支持的实验插件。"""
+        self._caps = caps
+        self._profile = profile
+        self._refresh_support_gate()
+
+    def _check_current_exp_support(self, params: dict[str, Any] | None = None) -> tuple[bool, str]:
+        exp = self._current_exp
+        if exp is None or self._caps is None or not bool(getattr(self._caps.links, "cmd_connected", False)):
+            return True, ""
+        try:
+            return exp.check_support(self._caps, self._profile, params)
+        except Exception:
+            return True, ""
+
+    def _refresh_support_gate(self) -> None:
+        t = current_theme()
+        for i in range(self.list_exps.count()):
+            it = self.list_exps.item(i)
+            if it is None or i >= len(self._experiments):
+                continue
+            exp_i = self._experiments[i]
+            ok_i, reason_i = (
+                exp_i.check_support(self._caps, self._profile, None)
+                if (self._caps is not None and bool(getattr(self._caps.links, "cmd_connected", False)))
+                else (True, "")
+            )
+            base_txt = f"[{exp_i.category}]\n{exp_i.name}"
+            it.setText(base_txt if ok_i else f"{base_txt}  [当前固件不支持]")
+            it.setToolTip("" if ok_i else f"当前连接固件不支持：{reason_i}")
+
         running = self.is_running() or self._prestart_pending
-        has_cmd = bool(link_mask & LINK_CMD)
-        has_both = (link_mask & (LINK_CMD | LINK_DATA)) == (LINK_CMD | LINK_DATA)
+        has_cmd = bool(self._link_mask & LINK_CMD)
+        has_both = (self._link_mask & (LINK_CMD | LINK_DATA)) == (LINK_CMD | LINK_DATA)
+        sup_ok, sup_reason = self._check_current_exp_support()
+
+        if has_cmd and (not sup_ok):
+            self.btn_recommend.setEnabled(False)
+            self.btn_recommend.setToolTip(f"当前固件不支持本工况：{sup_reason}")
+            self.btn_start.setEnabled(False)
+            self.btn_start.setToolTip(f"当前固件不支持本工况：{sup_reason}")
+            self.lbl_sys_hint.setStyleSheet(
+                f"background:{t.err_bg}; border:1px solid {t.err_border}; border-radius:4px; padding:5px 8px; "
+                f"color:{t.err_fg}; font-weight:700; font-size:11.5px;"
+            )
+            self.lbl_sys_hint.setText(f"⚠ 当前连接固件不支持本实验工况：{sup_reason}")
+            return
+
+        self.lbl_sys_hint.setStyleSheet(
+            f"background:{t.info_bg}; border:1px solid {t.info_border}; border-radius:4px; padding:5px 8px; "
+            f"color:{t.text_accent}; font-family:Menlo,monospace; font-size:11px;"
+        )
         self.btn_recommend.setEnabled(has_cmd and not running)
         self.btn_recommend.setToolTip(
             "读取板卡当前加减速度/限幅等参数，按本工况物理公式自动回填推荐采样与阶段时长"
             if has_cmd
-            else format_missing_links(link_mask, LINK_CMD)
+            else format_missing_links(self._link_mask, LINK_CMD)
         )
         self.btn_start.setEnabled(has_both and not running)
         self.btn_start.setToolTip(
-            "按当前配置启动自动化科研工况采集" if has_both else format_missing_links(link_mask, LINK_CMD | LINK_DATA)
+            "按当前配置启动自动化科研工况采集" if has_both else format_missing_links(self._link_mask, LINK_CMD | LINK_DATA)
         )
+
+    def set_link_state(self, link_mask: int) -> None:
+        """由全局 LinkGate 驱动：按 CMD / DATA 建链状态与固件能力门控推荐与启动按钮。"""
+        self._link_mask = int(link_mask)
+        has_cmd = bool(link_mask & LINK_CMD)
+        self._refresh_support_gate()
         if not has_cmd:
             self._probe_req_id += 1
             self.lbl_sys_hint.setText("未连接 CMD (Modbus) 串口 — 连接后将自动读取板卡参数并给出推荐采样时长")
@@ -710,6 +793,10 @@ class ExperimentStudioWidget(QWidget):
         ok_v, err_v = exp.validate_params(params)
         if not ok_v:
             QMessageBox.warning(self, "参数校验未通过", err_v)
+            return
+        sup_ok, sup_err = self._check_current_exp_support(params)
+        if not sup_ok:
+            QMessageBox.warning(self, "当前固件不支持所选工况", sup_err)
             return
 
         # 后台异步核查当前板卡加减速度/限幅与采数时长是否匹配，绝不卡死主线程
@@ -822,7 +909,7 @@ class ExperimentStudioWidget(QWidget):
         for c, txt in enumerate(vals):
             self.tbl_res.setItem(r, c, QTableWidgetItem(txt))
 
-    def _on_finished(self, out_dir: str, _runs: list[Any], fatal_err: str) -> None:
+    def _on_finished(self, out_dir: str, _runs: list[Any], fatal_err: str, recovery: Any = None) -> None:
         self._last_out_dir = out_dir
         self.btn_open_dir.setEnabled(bool(out_dir))
         self.btn_stop.setEnabled(False)
@@ -832,6 +919,23 @@ class ExperimentStudioWidget(QWidget):
         msg = f"⏹ 工况中止 ({fatal_err}) | 产物: {out_dir}" if fatal_err else f"✓ 工况执行完成: {out_dir}"
         self.sig_status.emit(msg)
         self.sig_queue_finished.emit()
+
+        if isinstance(recovery, FailureRecoveryReport) and recovery.failure_kind in (
+            "capability_unsupported",
+            "state_rejected",
+            "link_lost",
+        ):
+            t = current_theme()
+            self.lbl_sys_hint.setStyleSheet(
+                f"background:{t.err_bg}; border:1px solid {t.err_border}; border-radius:4px; padding:5px 8px; "
+                f"color:{t.err_fg}; font-weight:700; font-size:11.5px;"
+            )
+            self.lbl_sys_hint.setText(f"⚠ {recovery.user_title}：{fatal_err}")
+            if self.isVisible():
+                if recovery.failure_kind == "link_lost" and (not recovery.stop_confirmed):
+                    QMessageBox.critical(self, recovery.user_title, recovery.user_message)
+                else:
+                    QMessageBox.warning(self, recovery.user_title, recovery.user_message)
 
     def _on_open_selected_npz(self) -> None:
         row = self.tbl_res.currentRow()
