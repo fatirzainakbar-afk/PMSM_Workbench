@@ -1086,6 +1086,10 @@ class MainWindow(QMainWindow):
             od_plan = self.od_tab.build_live_read_plan() if active_tab == "od" else {}
             od_synced_epoch = self.od_tab.last_synced_epoch if active_tab == "od" else None
             studio_synced_epoch = self._last_studio_epoch if active_tab == "studio" else None
+            last_seen_epoch = self._last_seen_epoch
+            cur_ident = self._board_identity
+            cur_reg_types_raw = cur_ident.reg_types_raw if cur_ident is not None else None
+            cur_sensor_type = cur_ident.sensor_type if cur_ident is not None else self._last_sensor_type
 
             def _poll() -> None:
                 bundle: dict[str, Any] = {"tab": active_tab, "tab_epoch": tab_epoch}
@@ -1094,6 +1098,25 @@ class MainWindow(QMainWindow):
                     if not ok_z0 or sample is None:
                         return
                     bundle["zone0"] = sample
+
+                    any_epoch_changed = (
+                        sample.od_epoch > 0
+                        and last_seen_epoch is not None
+                        and sample.od_epoch != last_seen_epoch
+                    )
+                    od_epoch_changed = (
+                        active_tab == "od"
+                        and sample.od_epoch > 0
+                        and sample.od_epoch != od_synced_epoch
+                    )
+                    fresh_reg_types: int | None = None
+                    if cur_reg_types_raw is not None and (
+                        any_epoch_changed or (active_tab == "od" and (force_page or od_epoch_changed))
+                    ):
+                        ok_rt, rt_u32, _, _ = self.modbus.read_u32(mt.REG_SYS_REG_TYPES)
+                        if ok_rt and rt_u32 is not None:
+                            fresh_reg_types = int(rt_u32) & 0xFFFFFFFF
+                            bundle["reg_types_raw"] = fresh_reg_types
 
                     if active_tab == "monitor":
                         cockpit: dict[str, Any] = {}
@@ -1122,8 +1145,21 @@ class MainWindow(QMainWindow):
                     elif active_tab == "od":
                         epoch_changed = (sample.od_epoch > 0 and sample.od_epoch != od_synced_epoch)
                         fallback_tick = (sample.od_epoch == 0 and (tick_n % 5 == 0))
-                        if force_page or epoch_changed or fallback_tick:
-                            addrs: list[int] = list(od_plan.get("addrs", []))
+                        reg_types_changed = (
+                            fresh_reg_types is not None
+                            and cur_reg_types_raw is not None
+                            and fresh_reg_types != cur_reg_types_raw
+                        )
+                        if force_page or epoch_changed or fallback_tick or reg_types_changed:
+                            if reg_types_changed and prof is not None:
+                                ev_fresh = prof.evaluate(
+                                    sensor_type=cur_sensor_type,
+                                    spd_reg_type=(fresh_reg_types >> 16) & 0xFF,
+                                    pos_reg_type=(fresh_reg_types >> 24) & 0xFF,
+                                )
+                                addrs = sorted(e.addr for e in ev_fresh if e.active and e.readable)
+                            else:
+                                addrs = list(od_plan.get("addrs", []))
                             batch = self.modbus.read_u32_batch(addrs) if addrs else {}
                             od_vals = {a: u32 for a, (ok_r, u32, _, _) in batch.items() if ok_r and u32 is not None}
                             bundle["od_live"] = {"values": od_vals, "epoch": sample.od_epoch}
@@ -1199,6 +1235,10 @@ class MainWindow(QMainWindow):
         ):
             self._apply_cockpit_mirror(cockpit)
 
+        reg_types_raw = bundle.get("reg_types_raw")
+        if isinstance(reg_types_raw, int):
+            self._apply_live_reg_types(reg_types_raw)
+
         od_live = bundle.get("od_live")
         if isinstance(od_live, dict):
             all_applied = self.od_tab.apply_live_values(od_live.get("values", {}))
@@ -1261,6 +1301,26 @@ class MainWindow(QMainWindow):
 
         self.channel_bar.submit_bg(_worker)
 
+    def _apply_live_reg_types(self, reg_types_raw: int) -> bool:
+        """响应 0xFE1C 运行期调节器架构变化（如在线切换速度环 PI / LSEF），全链路重求值并同步视图。"""
+        ident = self._board_identity
+        val = int(reg_types_raw) & 0xFFFFFFFF
+        if ident is None or ident.reg_types_raw == val:
+            return False
+        from dataclasses import replace
+
+        new_ident = replace(ident, reg_types_raw=val)
+        self._board_identity = new_ident
+        self.od_tab.apply_identity(new_ident)
+        self.cli_widget.apply_profile(self._board_profile, self.od_tab.current_evaluated_entries())
+        self.bench_tab.apply_identity(new_ident)
+        self.channel_bar.refresh_identity_header(new_ident, self._board_profile)
+        self._recompute_capabilities()
+        spd_name = mt.REG_TYPE_NAMES.get(new_ident.spd_reg_type, str(new_ident.spd_reg_type))
+        algo_s = "LSEF (ADRC)" if new_ident.spd_reg_type == 4 else spd_name
+        self.statusBar().showMessage(f"✓ 检测到板卡速度环切换为 {algo_s}，已动态更新参数激活项与能力视图")
+        return True
+
     def _apply_board_sync(self, cfg: dict[str, Any]) -> None:
         ident = cfg.get("identity")
         if isinstance(ident, bc.SysIdentity):
@@ -1268,6 +1328,8 @@ class MainWindow(QMainWindow):
             self._last_sensor_type = ident.sensor_type
             self.channel_bar.refresh_identity_header(ident, self._board_profile)
             self.od_tab.apply_identity(ident)
+            self.cli_widget.apply_profile(self._board_profile, self.od_tab.current_evaluated_entries())
+            self.bench_tab.apply_identity(ident)
             self._recompute_capabilities()
             if ident.foc_freq_hz > 0:
                 self.telem.configure_stream(fs_foc_hz=float(ident.foc_freq_hz), clear_ring=False)

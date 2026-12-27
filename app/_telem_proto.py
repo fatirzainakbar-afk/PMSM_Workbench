@@ -439,10 +439,11 @@ _SCHEMA_16_CTRL = TelemSchema(
     16,
     "bin_ctrl",
     "bin32",
-    "12 通道速度/电流/电压/母线/电角控制全貌 (32 B 定点 + seq + flags + CRC16)",
+    "12 通道速度/电流/电压/电角控制全貌 (32 B 定点 + seq + flags + CRC16)",
     (
         FieldSpec("spd_ref", "PU", "i16", "q14"),
         FieldSpec("spd_meas", "PU", "i16", "q14"),
+        FieldSpec("spd_corr", "PU", "i16", "q14"),
         FieldSpec("spd_filt", "PU", "i16", "q14"),
         FieldSpec("rsv0", "PU", "i16", "q14"),
         FieldSpec("iq_ref", "PU", "i16", "q14"),
@@ -451,13 +452,12 @@ _SCHEMA_16_CTRL = TelemSchema(
         FieldSpec("id_fbk", "PU", "i16", "q14"),
         FieldSpec("uq_ref", "PU", "i16", "q14"),
         FieldSpec("ud_ref", "PU", "i16", "q14"),
-        FieldSpec("vbus", "PU", "u16", "q14"),
         FieldSpec("elec_angle", "deg", "u16", "angle_deg"),
     ),
-    payload_fmt="<10h2H",
-    spd_field="spd_filt",
+    payload_fmt="<11hH",
+    spd_field="spd_meas",
     iq_field="iq_fbk",
-    live_fields=("spd_filt", "iq_ref"),
+    live_fields=("spd_meas", "iq_ref"),
 )
 
 
@@ -989,7 +989,13 @@ def self_test() -> str:
     s6_hall = resolve_telem_schema(6, sensor_type=1, has_adrc=True)
     assert s6_hall is not None and s6_hall.code == "hall" and s6_hall.fields[0].name == "raw_sector"
     s16_ctrl = resolve_telem_schema(16, sensor_type=4, has_adrc=False)
-    assert s16_ctrl is not None and s16_ctrl.code == "bin_ctrl" and s16_ctrl.fields[2].name == "spd_filt"
+    assert (
+        s16_ctrl is not None
+        and s16_ctrl.code == "bin_ctrl"
+        and s16_ctrl.payload_fmt == "<11hH"
+        and s16_ctrl.fields[2].name == "spd_corr"
+        and s16_ctrl.fields[3].name == "spd_filt"
+    )
     assert build_bin32_dtype(s16_ctrl).itemsize == BIN_FRAME_BYTES
 
     return "TELEM_PROTO_SELF_TEST_PASS (CRC16 + 3x32B Schema + 传感/架构自适配 + 通道身份帧0xFE + 假同步抗扰 + seq回绕丢帧)"

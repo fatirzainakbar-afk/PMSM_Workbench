@@ -180,6 +180,7 @@ class OdParamsWidget(QWidget):
         self._cmd_connected = False
         self._spd_algo = "unknown"  # "lsef" | "pi" | "unknown"
         self._sensor_type: int | None = None
+        self._reg_types_raw: int | None = None
         self._last_state: int | None = None
         self._last_quiescent: int | None = None
         self._last_fault: int | None = None
@@ -771,6 +772,8 @@ class OdParamsWidget(QWidget):
             self._last_epoch = None
             self._last_nvm_word = None
             self._identity = None
+            self._sensor_type = None
+            self._reg_types_raw = None
             muted_kv = f"font-family:Menlo,monospace; font-size:11.5px; color:{t.text_muted};"
             self.lbl_state.setText("主状态: —")
             set_style_cached(self.lbl_state, (t.mode, "muted"), muted_kv)
@@ -803,10 +806,50 @@ class OdParamsWidget(QWidget):
     def set_row_text(self, row: int, text: str) -> None:
         self._edits[row].setText(text)
 
+    def re_evaluate_profile_for_identity(self) -> list[op.EvaluatedOdObject]:
+        """当 0xFE1C 调节器架构或传感器类型在线切换时，原地重算外部字典 when/writable/nvm 激活态。"""
+        if self._profile is None:
+            return []
+        ident = self._identity
+        evaluated = self._profile.evaluate(
+            sensor_type=ident.sensor_type if ident is not None else None,
+            spd_reg_type=ident.spd_reg_type if ident is not None else None,
+            pos_reg_type=ident.pos_reg_type if ident is not None else None,
+        )
+        self._evaluated = evaluated
+        self._entries = {e.addr: e for e in evaluated}
+        t = current_theme()
+        self._populating = True
+        try:
+            for row_i, meta in enumerate(self._param_metas):
+                entry = self._entries.get(meta.addr)
+                ed = self._edits[row_i]
+                if entry is not None and not entry.active:
+                    self._inactive_rows.add(row_i)
+                    self._dirty_rows.discard(row_i)
+                    self._orig_texts[row_i] = "N/A (未激活)"
+                    ed.setText("N/A (未激活)")
+                    self._set_row_visual(row_i, "未激活", t.text_muted, _edit_style("ro", t))
+                elif row_i in self._inactive_rows:
+                    self._inactive_rows.discard(row_i)
+                    self._dirty_rows.discard(row_i)
+                    self._orig_texts[row_i] = ""
+                    ed.setText("—")
+                    self._set_row_visual(row_i, "待同步", t.text_muted, _edit_style("clean", t))
+        finally:
+            self._populating = False
+        self._update_row_permissions()
+        return list(self._evaluated)
+
     def apply_identity(self, ident: bc.Zone4Identity) -> None:
-        """应用建链时单帧读取的域 4 静态身份铭牌（无需探测异常即可知板型/主频/调节器架构）。"""
+        """应用建链或运行期同步的系统身份铭牌（支持 0xFE1C 调节器在线切换并原地重求值）。"""
+        arch_changed = (
+            self._sensor_type != ident.sensor_type
+            or self._reg_types_raw != ident.reg_types_raw
+        )
         self._identity = ident
         self._sensor_type = ident.sensor_type
+        self._reg_types_raw = ident.reg_types_raw
         self._spd_algo = ident.spd_algo_key
         t = current_theme()
         self.lbl_sensor.setText(f"传感器: {mt.SENSOR_TYPE_NAMES.get(ident.sensor_type, str(ident.sensor_type))} ({ident.sensor_type})")
@@ -831,7 +874,10 @@ class OdParamsWidget(QWidget):
         self.lbl_caps.setText(f"能力: {decode_caps_summary(ident.caps)}")
         self.lbl_caps.setToolTip(f"0xFE0C MOTOR_CAPS = 0x{ident.caps:08X}")
         self._refresh_profile_banner(t)
-        self._update_row_permissions()
+        if arch_changed and self._profile is not None:
+            self.re_evaluate_profile_for_identity()
+        else:
+            self._update_row_permissions()
 
     def update_live_gate(
         self,
@@ -1116,12 +1162,13 @@ class OdParamsWidget(QWidget):
         self._refreshing = True
         self._update_row_permissions()
 
-        addrs_to_read: list[int] = []
+        prof_snap = self._profile
+        fallback_addrs: list[int] = []
         for meta in self._param_metas:
             entry = self._entries.get(meta.addr)
             if entry is not None and (not entry.active or not entry.readable):
                 continue
-            addrs_to_read.append(meta.addr)
+            fallback_addrs.append(meta.addr)
 
         def _worker() -> None:
             try:
@@ -1131,6 +1178,15 @@ class OdParamsWidget(QWidget):
                     batch_res: dict[int, tuple[bool, int | None, int | None, str]] = {}
                     err_msg = msg_z0 or msg_z4 or "读取系统档案失败"
                 else:
+                    if prof_snap is not None and ok_z4 and ident is not None:
+                        ev_fresh = prof_snap.evaluate(
+                            sensor_type=ident.sensor_type,
+                            spd_reg_type=ident.spd_reg_type,
+                            pos_reg_type=ident.pos_reg_type,
+                        )
+                        addrs_to_read = [e.addr for e in ev_fresh if e.active and e.readable]
+                    else:
+                        addrs_to_read = fallback_addrs
                     batch_res = self._modbus.read_u32_batch(addrs_to_read) if addrs_to_read else {}
                     err_msg = ""
             except Exception as err:

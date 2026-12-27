@@ -4,4 +4,4 @@ PySide6-Essentials>=6.7
 pyqtgraph>=0.13.7
 numpy>=1.26
 pyserial>=3.5
-pymodbus>=3.7
+pymodbus>=3.7,<3.17

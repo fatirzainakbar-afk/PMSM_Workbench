@@ -984,13 +984,18 @@ def create_modbus_client(
         from pymodbus.framer import FramerType
 
         host, port = _MANAGER.resolve_endpoint(endpoint)
-        return ModbusTcpClient(
+        cli = ModbusTcpClient(
             host=host,
             port=port,
             framer=FramerType.RTU,
             timeout=timeout_s,
             retries=eff_retries,
         )
+        # pymodbus>=3.17 将 ModbusTcpClient 默认切为内部异步事件循环，会使 cli.socket 为 None
+        # 从而失效 TCP_NODELAY 与重试前残帧排空；显式保持同步 socket 语义以兼容全版本。
+        if hasattr(cli, "_run_async"):
+            setattr(cli, "_run_async", False)
+        return cli
 
     from pymodbus.client import ModbusSerialClient
 
@@ -1121,12 +1126,20 @@ def run_self_test() -> str:
     mgr.release_if_unused(["/dev/cu.usbmodem1"])
     assert not mock.is_running() and mock.stop_count == 1
 
-    # 4. Modbus TCP-RTU Framer 校验（裸 RTU 帧无 MBAP 头）
+    # 4. Modbus TCP-RTU Framer 校验（裸 RTU 帧无 MBAP 头；兼容 pymodbus <3.17 与 >=3.17 PDU 类名）
     from pymodbus.framer import FramerType
-    from pymodbus.pdu.register_message import ReadHoldingRegistersRequest
 
     cli = create_modbus_client("rtt://tcp/127.0.0.1:19090", timeout_s=0.3)
-    raw = cli.framer.buildFrame(ReadHoldingRegistersRequest(address=0xFE00, count=2, dev_id=1))
+    assert not getattr(cli, "_run_async", False)
+    try:
+        from pymodbus.pdu.register_message import ReadHoldingRegistersRequest
+
+        req_pdu = ReadHoldingRegistersRequest(address=0xFE00, count=2, dev_id=1)
+    except ImportError:
+        from pymodbus.pdu.data_message import PDUreadHoldingRegisters
+
+        req_pdu = PDUreadHoldingRegisters(True, 1, address=0xFE00, count=2)
+    raw = cli.framer.buildFrame(req_pdu)
     assert len(raw) == 8 and raw[:6] == bytes([1, 3, 0xFE, 0x00, 0x00, 0x02])
     assert FramerType.RTU is not None
 
