@@ -794,7 +794,7 @@ class ParamIdentWidget(QWidget):
         nb = max(60.0, sc.spd_base_rpm)
 
         self.sp_target_i_a.setRange(round(0.02 * ib, 3), round(0.40 * ib, 2))
-        self.sp_target_i_a.setValue(round(0.075 * ib, 2))
+        self.sp_target_i_a.setValue(round(0.15 * ib, 2))
 
         self.sp_max_u_v.setRange(round(0.04 * vb, 2), round(0.50 * vb, 2))
         self.sp_max_u_v.setValue(round(0.18 * vb, 2))
@@ -806,7 +806,7 @@ class ParamIdentWidget(QWidget):
         self.sp_spd_guard_rpm.setValue(round(0.65 * nb, 0))
 
         self.sp_i_guard_a.setRange(round(0.06 * ib, 2), round(0.80 * ib, 2))
-        self.sp_i_guard_a.setValue(round(0.25 * ib, 2))
+        self.sp_i_guard_a.setValue(round(0.50 * ib, 2))
 
     def _refresh_scale_banner(self) -> None:
         t = current_theme()

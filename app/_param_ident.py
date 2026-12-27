@@ -1894,7 +1894,9 @@ def evaluate_closed_loop_speed(
     if w_obs_all is None:
         w_obs_all = cols.get("spd_filt_PU")
     dist_all = cols.get("spd_dist_obs_PU")
-    iq_obs_all = cols.get("iq_obs_PU")
+    iq_obs_all = cols.get("iq_sync_PU")
+    if iq_obs_all is None:
+        iq_obs_all = cols.get("iq_obs_PU")
     iq_fbk_all = cols.get("iq_fbk_PU")
     empty = np.empty(0, dtype=np.float64)
 
@@ -2286,7 +2288,7 @@ def run_offline_self_test() -> tuple[bool, str]:
     rng = np.random.default_rng(20261220)
     scale = BaseScale(
         vbase_v=48.0 / math.sqrt(3.0),
-        ibase_a=40.0,
+        ibase_a=20.0,
         spd_base_rpm=1000.0,
         pole_pairs=7,
         foc_freq_hz=20000.0,
@@ -2327,7 +2329,7 @@ def run_offline_self_test() -> tuple[bool, str]:
     i_cur = 0.0
     u_cur = 0.0
     tau_d_s = ld_true_h / scale.z_base_ohm
-    for k_step, i_cmd_est in enumerate((0.04, 0.08, 0.12, 0.16)):
+    for k_step, i_cmd_est in enumerate((0.08, 0.16, 0.24, 0.32)):
         u_target = vd_true_pu + rs_true_pu * i_cmd_est
         n_pts = 1600  # 80 ms/step
         u_arr = np.empty(n_pts)
@@ -2352,7 +2354,7 @@ def run_offline_self_test() -> tuple[bool, str]:
 
     # 2. 合成阶段 2 D/Q 轴斜坡受限电压脉冲暂态数据（Q 轴注入真实自由空载转子起转反电势下凹耦合）
     for ax, l_true_h_ax, l_true_pu_ax in (("d", ld_true_h, ld_true_pu), ("q", lq_true_h, lq_true_pu)):
-        u_cmd = recommend_pulse_voltage_pu(res1.rs_param.pu_val, res1.vdead_param.pu_val, target_i_pu=0.10)
+        u_cmd = recommend_pulse_voltage_pu(res1.rs_param.pu_val, res1.vdead_param.pu_val, target_i_pu=0.20)
         n_pre = 100
         n_pls = 400  # 20 ms（复现实机通信往返期间自由转子大幅起转下凹）
         n_tot = n_pre + n_pls
@@ -2574,7 +2576,7 @@ def run_offline_self_test() -> tuple[bool, str]:
             wr_s = min(0.42, wr_s + 2.0 * dt)
         elif k >= (n_sl1 + n_sacc):
             wr_s = max(0.24, wr_s - 0.6 * dt)
-        u_iq = max(-0.125, min(0.125, kp_spd * (wr_s - z1_s) - z2_s))
+        u_iq = max(-0.25, min(0.25, kp_spd * (wr_s - z1_s) - z2_s))
         iq_f = (tc_true_pu + b_true_pu * w_r) / flux_true_pu
         w_r = max(0.0, w_r + b0_true * (u_iq - iq_f) * dt)
         cl_elec_rad += (w_r * scale.w_elec_base_rads) * dt
@@ -2598,7 +2600,7 @@ def run_offline_self_test() -> tuple[bool, str]:
             "spd_meas_PU": _quant_q14(wmeas_cl2),
             "spd_obs_PU": _quant_q14(wobs_cl2),
             "spd_dist_obs_PU": _quant_q14(z2_cl2),
-            "iq_obs_PU": _quant_q14(iq_cl2),
+            "iq_sync_PU": _quant_q14(iq_cl2),
             "iq_fbk_PU": _quant_q14(iq_cl2 + rng.normal(0.0, 0.0003, size=n_stot)),
         },
         ph_cl2,

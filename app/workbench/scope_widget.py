@@ -42,8 +42,8 @@ from workbench.theme import ThemeTokens, current_theme
 from workbench.ui_utils import DeviceBoundCombo, LINK_CMD, LINK_DATA, LINK_NONE
 
 CHANNEL_PRESETS: dict[str, set[str]] = {
-    "速度跟踪": {"spd_ref", "spd_meas", "spd_obs", "spd_filt"},
-    "ADRC同步": {"spd_obs", "spd_dist_obs", "iq_ref", "iq_obs"},
+    "速度跟踪": {"spd_ref", "spd_meas", "spd_corr", "spd_obs", "spd_filt"},
+    "ADRC同步": {"spd_corr", "spd_obs", "spd_dist_obs", "iq_ref", "iq_sync"},
     "电流电压": {"iq_ref", "iq_fbk", "id_fbk", "uq_ref", "ud_ref"},
     "三相内环": {"ia_fbk", "ib_fbk", "ic_fbk", "iq_ref", "iq_fbk"},
     "霍尔几何": {"spd_meas", "spd_obs", "step_period", "raw_sector", "elec_angle", "mech_angle"},
@@ -387,7 +387,7 @@ class ScopeWidget(QWidget):
 
         self.cb_fft_ch.clear()
         default_on = (
-            {"spd_ref", "spd_meas", "spd_obs", "spd_dist_obs", "iq_ref", "iq_obs"}
+            {"spd_ref", "spd_meas", "spd_corr", "spd_obs", "spd_dist_obs", "iq_ref", "iq_sync"}
             if self._board_has_adrc
             else {"spd_ref", "spd_meas", "spd_filt", "iq_ref", "iq_fbk"}
         )

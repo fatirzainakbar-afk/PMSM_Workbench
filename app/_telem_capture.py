@@ -472,17 +472,26 @@ def _save_bin32_plot(
 
     fig, axes = plt.subplots(4, 1, sharex=True, figsize=(12, 8.6), dpi=135)
 
-    if schema.group_id == 16:  # ADRC_FULL (12ch)
+    if schema.group_id == 16:  # BIN_ADRC / BIN_CTRL (12ch)
         axes[0].plot(ts, cols["spd_meas_PU"], linewidth=0.55, alpha=0.45, color="tab:gray", label="spd_meas")
-        axes[0].plot(ts, cols["spd_obs_PU"], linewidth=0.95, color="tab:blue", label="spd_obs (z1)")
+        if "spd_corr_PU" in cols:
+            axes[0].plot(ts, cols["spd_corr_PU"], linewidth=0.75, alpha=0.80, color="tab:cyan", label="spd_corr")
+        if "spd_obs_PU" in cols:
+            axes[0].plot(ts, cols["spd_obs_PU"], linewidth=0.95, color="tab:blue", label="spd_obs (z1)")
+        elif "spd_filt_PU" in cols:
+            axes[0].plot(ts, cols["spd_filt_PU"], linewidth=0.95, color="tab:blue", label="spd_filt")
         axes[0].plot(ts, cols["spd_ref_PU"], linewidth=0.95, linestyle="--", color="tab:red", label="spd_ref")
         axes[0].set_ylabel("Speed (PU)", fontsize=9)
-        axes[0].legend(loc="upper right", fontsize=7.5, ncol=3)
+        axes[0].legend(loc="upper right", fontsize=7.5, ncol=4)
 
         axes[1].plot(ts, cols["iq_fbk_PU"], linewidth=0.55, alpha=0.45, color="tab:gray", label="iq_fbk")
         axes[1].plot(ts, cols["iq_ref_PU"], linewidth=0.85, color="tab:blue", label="iq_ref")
-        axes[1].plot(ts, cols["iq_obs_PU"], linewidth=0.85, color="tab:orange", label="iq_obs")
-        axes[1].plot(ts, cols["spd_dist_obs_PU"], linewidth=0.85, color="tab:green", label="z2 (dist)")
+        if "iq_sync_PU" in cols:
+            axes[1].plot(ts, cols["iq_sync_PU"], linewidth=0.85, color="tab:orange", label="iq_sync (u_c)")
+        elif "iq_obs_PU" in cols:
+            axes[1].plot(ts, cols["iq_obs_PU"], linewidth=0.85, color="tab:orange", label="iq_sync (u_c)")
+        if "spd_dist_obs_PU" in cols:
+            axes[1].plot(ts, cols["spd_dist_obs_PU"], linewidth=0.85, color="tab:green", label="z2 (dist)")
         axes[1].set_ylabel("Current / Z2 (PU)", fontsize=9)
         axes[1].legend(loc="upper right", fontsize=7.5, ncol=4)
 
@@ -492,8 +501,12 @@ def _save_bin32_plot(
         axes[2].set_ylabel("Udq / Id (PU)", fontsize=9)
         axes[2].legend(loc="upper right", fontsize=7.5, ncol=3)
 
-        axes[3].plot(ts, cols["vbus_PU"], linewidth=0.85, color="tab:olive", label="vbus (PU)")
-        axes[3].set_ylabel("Vbus (PU)", fontsize=9)
+        if "vbus_PU" in cols:
+            axes[3].plot(ts, cols["vbus_PU"], linewidth=0.85, color="tab:olive", label="vbus (PU)")
+            axes[3].set_ylabel("Vbus (PU)", fontsize=9)
+        else:
+            axes[3].plot(ts, cols["elec_angle_deg"], linewidth=0.65, color="tab:olive", label="elec_angle (deg)")
+            axes[3].set_ylabel("ElecAngle (deg)", fontsize=9)
         axes[3].legend(loc="upper left", fontsize=7.5)
         ax3r = axes[3].twinx()
         ax3r.step(ts, cols["main_state"], where="post", linewidth=0.8, color="tab:red", alpha=0.75, label="MainState")

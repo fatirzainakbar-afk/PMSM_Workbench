@@ -57,11 +57,11 @@ class IdentAbortError(Exception):
 class IdentRunConfig:
     """参数辨识安全激励限幅配置（纯标幺控制量 + 基准覆盖）。"""
 
-    target_i_pu: float = 0.075      # 静止电阻/电感测试目标稳态电流 (PU, 40A板卡对应 3.0A < OC_WARN 5.0A)
+    target_i_pu: float = 0.15       # 静止电阻/电感测试目标稳态电流 (PU, 20A板卡对应 3.0A < OC_WARN 5.0A)
     max_u_static_pu: float = 0.18   # 静止阶段开环电压硬上限 (PU, 48V板卡对应相峰值 5.0V)
     max_spd_rot_pu: float = 0.48    # 旋转阶段最高允许目标转速上限 (PU, 降低旋转动能防单向电源再生泵升)
     spd_guard_pu: float = 0.65      # 旋转阶段实时超速急停护栏 (PU)
-    i_guard_pu: float = 0.25        # 全阶段实时过流急停护栏 (PU, 40A板卡对应 10.0A)
+    i_guard_pu: float = 0.50        # 全阶段实时过流急停护栏 (PU, 20A板卡对应 10.0A)
     q_axis_locked: bool = False     # True=用户已机械锁紧转轴，允许较长 Q 轴脉冲
     spd_min_pu: float = 0.0         # 固件 0xFE16 声明的速度闭环最低转速幅值下限 (PU)
     spd_max_pu: float = 1.0         # 固件 0xFE18 声明的速度闭环最高转速幅值上限 (PU)

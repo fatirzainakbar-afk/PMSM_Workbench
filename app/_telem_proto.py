@@ -254,12 +254,12 @@ TELEM_SCHEMAS: dict[int, TelemSchema] = {
         2,
         "adrc",
         "justfloat",
-        "LESO2 速度 / 扰动观测 Z2 / 同步前 IqRef / 同步输入 IqObs (VOFA+ 4ch)",
+        "LESO2 速度 / 扰动观测 Z2 / 同步前 IqRef / 同步输入 IqSync (u_c) (VOFA+ 4ch)",
         (
             FieldSpec("spd_obs", "PU", "f32", "q16"),
             FieldSpec("spd_dist_obs", "PU", "f32", "q16"),
             FieldSpec("iq_ref", "PU", "f32", "q16"),
-            FieldSpec("iq_obs", "PU", "f32", "q16"),
+            FieldSpec("iq_sync", "PU", "f32", "q16"),
         ),
         spd_field="spd_obs",
         iq_field="iq_ref",
@@ -327,18 +327,18 @@ TELEM_SCHEMAS: dict[int, TelemSchema] = {
         (
             FieldSpec("spd_ref", "PU", "i16", "q14"),
             FieldSpec("spd_meas", "PU", "i16", "q14"),
+            FieldSpec("spd_corr", "PU", "i16", "q14"),
             FieldSpec("spd_obs", "PU", "i16", "q14"),
             FieldSpec("spd_dist_obs", "PU", "i16", "q14"),
             FieldSpec("iq_ref", "PU", "i16", "q14"),
-            FieldSpec("iq_obs", "PU", "i16", "q14"),
+            FieldSpec("iq_sync", "PU", "i16", "q14"),
             FieldSpec("iq_fbk", "PU", "i16", "q14"),
             FieldSpec("id_fbk", "PU", "i16", "q14"),
             FieldSpec("uq_ref", "PU", "i16", "q14"),
             FieldSpec("ud_ref", "PU", "i16", "q14"),
-            FieldSpec("vbus", "PU", "u16", "q14"),
             FieldSpec("elec_angle", "deg", "u16", "angle_deg"),
         ),
-        payload_fmt="<10h2H",
+        payload_fmt="<11hH",
         spd_field="spd_obs",
         iq_field="iq_fbk",
         live_fields=("spd_obs", "iq_ref"),
@@ -915,15 +915,15 @@ def self_test() -> str:
     f_vals = (
         int(round(1.00 * Q14_SCALE)),    # spd_ref (exact +1.0 PU)
         int(round(1.15 * Q14_SCALE)),    # spd_meas (> +1.0 PU overshoot preserved!)
+        int(round(1.01 * Q14_SCALE)),    # spd_corr (SGSC calibrated speed)
         int(round(-1.12 * Q14_SCALE)),   # spd_obs (< -1.0 PU overshoot preserved!)
         int(round(-0.005 * Q14_SCALE)),  # spd_dist_obs
         int(round(0.02 * Q14_SCALE)),    # iq_ref
-        int(round(0.018 * Q14_SCALE)),   # iq_obs
+        int(round(0.018 * Q14_SCALE)),   # iq_sync (u_c)
         int(round(0.019 * Q14_SCALE)),   # iq_fbk
         int(round(0.001 * Q14_SCALE)),   # id_fbk
         int(round(0.25 * Q14_SCALE)),    # uq_ref
         int(round(-0.02 * Q14_SCALE)),   # ud_ref
-        int(round(1.74 * Q14_SCALE)),    # vbus
         0x55AA,                          # elec_angle -> bytes AA 55 embedded in payload!
     )
     f0 = pack_bin32_frame(16, 65534, (5 | (4 << 3) | 0x40 | 0x80), f_vals)
@@ -959,8 +959,8 @@ def self_test() -> str:
     assert list(cols["spd_valid"]) == [1, 1, 1, 1]
     assert abs(cols["spd_ref_PU"][0] - 1.00) < 1e-6
     assert abs(cols["spd_meas_PU"][0] - 1.15) < 2e-4
+    assert abs(cols["spd_corr_PU"][0] - 1.01) < 2e-4
     assert abs(cols["spd_obs_PU"][0] - (-1.12)) < 2e-4
-    assert abs(cols["vbus_PU"][0] - 1.74) < 2e-4
     assert abs(cols["elec_angle_deg"][0] - (0x55AA * TICKS_TO_DEG)) < 1e-4
 
     # 3. Verify Schema 17 (HALL_GEO, mixed u32/u16/i16/u8/i8) and Schema 18 (FOC_INNER)

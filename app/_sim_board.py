@@ -132,7 +132,7 @@ def build_profile_spec(name: str, board_tag_override: str | None = None) -> SimP
             spawn_data_pty=True,
             spawn_log_pty=True,
             vbase_mv=27713,
-            ibase_ma=40000,
+            ibase_ma=20000,
             pwm_scale=(500 << 16) | 4250,
         )
 
@@ -155,7 +155,7 @@ def build_profile_spec(name: str, board_tag_override: str | None = None) -> SimP
             spawn_data_pty=False,
             spawn_log_pty=False,
             vbase_mv=27713,
-            ibase_ma=40000,
+            ibase_ma=20000,
             pwm_scale=(500 << 16) | 4250,
         )
 
@@ -1029,22 +1029,40 @@ class VirtualPMSMBoard:
         ic = -(ia + ib)
 
         flags = (self.state & 0x07) | (0x80 if abs(self.spd_pu) > 0.01 else 0x00)
-        if group_id == 16:  # BIN_ADRC (12ch 32B, signed/unsigned Q14 PU)
-            payload = struct.pack(
-                "<10h2H",
-                _clamp_i16(self.spd_target_pu * tp.Q14_SCALE),
-                _clamp_i16((self.spd_pu + n) * tp.Q14_SCALE),
-                _clamp_i16((self.spd_obs_pu + n * 0.5) * tp.Q14_SCALE),
-                _clamp_i16(self.dist_obs_pu * tp.Q14_SCALE),
-                _clamp_i16(self.iq_ref_pu * tp.Q14_SCALE),
-                _clamp_i16(self.iq_fbk_pu * tp.Q14_SCALE),
-                _clamp_i16((self.iq_fbk_pu + n) * tp.Q14_SCALE),
-                _clamp_i16((self.id_fbk_pu + n) * tp.Q14_SCALE),
-                _clamp_i16(self.uq_ref_pu * tp.Q14_SCALE),
-                _clamp_i16(self.ud_ref_pu * tp.Q14_SCALE),
-                _clamp_u16(self.vbus_pu * tp.Q14_SCALE),
-                _clamp_u16(self.elec_angle_ticks),
-            )
+        if group_id == 16:  # BIN_ADRC / BIN_CTRL (12ch 32B, signed/unsigned Q14 PU)
+            has_adrc = ((self.spec.reg_types_raw >> 16) & 0xFF) == 4
+            if has_adrc:
+                payload = struct.pack(
+                    "<11hH",
+                    _clamp_i16(self.spd_target_pu * tp.Q14_SCALE),
+                    _clamp_i16((self.spd_pu + n) * tp.Q14_SCALE),
+                    _clamp_i16((self.spd_pu + n * 0.3) * tp.Q14_SCALE),
+                    _clamp_i16((self.spd_obs_pu + n * 0.5) * tp.Q14_SCALE),
+                    _clamp_i16(self.dist_obs_pu * tp.Q14_SCALE),
+                    _clamp_i16(self.iq_ref_pu * tp.Q14_SCALE),
+                    _clamp_i16(self.iq_fbk_pu * tp.Q14_SCALE),
+                    _clamp_i16((self.iq_fbk_pu + n) * tp.Q14_SCALE),
+                    _clamp_i16((self.id_fbk_pu + n) * tp.Q14_SCALE),
+                    _clamp_i16(self.uq_ref_pu * tp.Q14_SCALE),
+                    _clamp_i16(self.ud_ref_pu * tp.Q14_SCALE),
+                    _clamp_u16(self.elec_angle_ticks),
+                )
+            else:
+                payload = struct.pack(
+                    "<10h2H",
+                    _clamp_i16(self.spd_target_pu * tp.Q14_SCALE),
+                    _clamp_i16((self.spd_pu + n) * tp.Q14_SCALE),
+                    _clamp_i16((self.spd_obs_pu + n * 0.5) * tp.Q14_SCALE),
+                    _clamp_i16(self.dist_obs_pu * tp.Q14_SCALE),
+                    _clamp_i16(self.iq_ref_pu * tp.Q14_SCALE),
+                    _clamp_i16(self.iq_fbk_pu * tp.Q14_SCALE),
+                    _clamp_i16((self.iq_fbk_pu + n) * tp.Q14_SCALE),
+                    _clamp_i16((self.id_fbk_pu + n) * tp.Q14_SCALE),
+                    _clamp_i16(self.uq_ref_pu * tp.Q14_SCALE),
+                    _clamp_i16(self.ud_ref_pu * tp.Q14_SCALE),
+                    _clamp_u16(self.vbus_pu * tp.Q14_SCALE),
+                    _clamp_u16(self.elec_angle_ticks),
+                )
             body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 16, flags) + payload
             return body + struct.pack("<H", tp.crc16_modbus(body))
 
