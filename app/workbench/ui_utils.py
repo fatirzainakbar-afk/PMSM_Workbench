@@ -24,11 +24,26 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
-from PySide6.QtCore import QEvent, QLocale, QObject, Qt, Signal
-from PySide6.QtGui import QFocusEvent, QFontMetrics, QInputMethodEvent, QKeyEvent
-from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QDoubleSpinBox, QLineEdit, QSlider, QWidget
+from PySide6.QtCore import QEvent, QLocale, QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFocusEvent, QFontMetrics, QInputMethodEvent, QKeyEvent, QResizeEvent
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QComboBox,
+    QDoubleSpinBox,
+    QGridLayout,
+    QHeaderView,
+    QLayout,
+    QLayoutItem,
+    QLineEdit,
+    QSizePolicy,
+    QSlider,
+    QStyle,
+    QTableWidget,
+    QWidget,
+)
 
 _TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
 if _TOOLS_DIR not in sys.path:
@@ -988,3 +1003,349 @@ class ThreadStdoutRouter:
             yield
         finally:
             cls._local.sink = prev
+
+
+# -----------------------------------------------------------------------------
+# 响应式自适应布局基元（13 寸窄屏零横向滚动，大屏自动扩展列数）
+# -----------------------------------------------------------------------------
+class FlowLayout(QLayout):
+    """自适应流式折行布局：按容器实时宽度自动换排按钮/复选框/芯片，彻底消除横向溢出。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        margin: int = 0,
+        h_spacing: int = 6,
+        v_spacing: int = 5,
+    ) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_space = int(h_spacing)
+        self._v_space = int(v_spacing)
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def horizontalSpacing(self) -> int:
+        return self._h_space
+
+    def verticalSpacing(self) -> int:
+        return self._v_space
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, max(1, width), 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize(0, 0)
+        for item in self._items:
+            wid = item.widget()
+            if wid is not None and wid.isHidden():
+                continue
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_h = 0
+        row_entries: list[tuple[QLayoutItem, int, QSize]] = []
+
+        def _flush_row(row_y: int, r_h: int) -> None:
+            if test_only or not row_entries:
+                return
+            for it_r, ix, sz in row_entries:
+                iy = row_y + max(0, (r_h - sz.height()) // 2)
+                it_r.setGeometry(QRect(QPoint(ix, iy), sz))
+
+        for item in self._items:
+            wid = item.widget()
+            if wid is not None and wid.isHidden():
+                continue
+            hint = item.sizeHint()
+            if eff.width() > 0 and hint.width() > eff.width():
+                hint = QSize(eff.width(), hint.height())
+            next_x = x + hint.width() + self._h_space
+            if (next_x - self._h_space) > eff.right() + 1 and line_h > 0:
+                _flush_row(y, line_h)
+                row_entries.clear()
+                x = eff.x()
+                y = y + line_h + self._v_space
+                next_x = x + hint.width() + self._h_space
+                line_h = 0
+            row_entries.append((item, x, hint))
+            x = next_x
+            line_h = max(line_h, hint.height())
+
+        _flush_row(y, line_h)
+        return (y + line_h - rect.y()) + m.bottom()
+
+
+class FlowContainer(QWidget):
+    """封装 FlowLayout 的标准 height-for-width 容器，确保在 QScrollArea/QGridLayout 中随宽变化即时更新高度。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        margin: int = 0,
+        h_spacing: int = 8,
+        v_spacing: int = 4,
+    ) -> None:
+        super().__init__(parent)
+        self.flow = FlowLayout(self, margin=margin, h_spacing=h_spacing, v_spacing=v_spacing)
+        pol = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        pol.setHeightForWidth(True)
+        self.setSizePolicy(pol)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self.flow.heightForWidth(width)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self.updateGeometry()
+
+
+def apply_compact_combobox(
+    combo: QComboBox,
+    *,
+    min_chars: int = 10,
+    min_width: int = 0,
+    expanding: bool = True,
+) -> None:
+    """防止 QComboBox 被长下拉选项撑爆水平宽度（展开时仍由 NoWheelFilter 自动全宽显示）。"""
+    combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    combo.setMinimumContentsLength(max(4, int(min_chars)))
+    if min_width > 0:
+        combo.setMinimumWidth(int(min_width))
+    if expanding:
+        combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+
+class ResponsiveFormGrid(QWidget):
+    """按可用宽度动态重排列数的表单网格（窄屏 1 列 → 13 寸屏 2 列 → 大屏 3 列），零横向溢出。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        col_breakpoints: tuple[int, int] = (640, 1180),
+        h_spacing: int = 10,
+        v_spacing: int = 6,
+    ) -> None:
+        super().__init__(parent)
+        self._bp_2, self._bp_3 = int(col_breakpoints[0]), int(col_breakpoints[1])
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(h_spacing)
+        self._grid.setVerticalSpacing(v_spacing)
+        self._entries: list[tuple[str, QWidget | None, QWidget]] = []
+        self._current_cols: int = 0
+
+    def add_field(self, label: QWidget, widget: QWidget, *, full_row: bool = False) -> None:
+        self._entries.append(("full_field" if full_row else "field", label, widget))
+
+    def add_bool(self, checkbox: QWidget) -> None:
+        self._entries.append(("bool", None, checkbox))
+
+    def add_full_block(self, label: QWidget | None, widget: QWidget) -> None:
+        self._entries.append(("block", label, widget))
+
+    def finalize(self) -> None:
+        w = self.width() if self.width() > 50 else 860
+        self._rebuild(self._calc_cols(w))
+
+    def _calc_cols(self, width: int) -> int:
+        if width >= self._bp_3:
+            return 3
+        if width >= self._bp_2:
+            return 2
+        return 1
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        target_cols = self._calc_cols(event.size().width())
+        if target_cols != self._current_cols and self._entries:
+            self._rebuild(target_cols)
+
+    def _rebuild(self, cols: int) -> None:
+        self._current_cols = cols
+        while self._grid.count() > 0:
+            self._grid.takeAt(0)
+        for ci in range(6):
+            self._grid.setColumnStretch(ci, 0)
+        for ci in range(cols):
+            self._grid.setColumnStretch(ci * 2, 0)
+            self._grid.setColumnStretch(ci * 2 + 1, 1)
+
+        total_span = cols * 2
+        r = 0
+        c = 0
+        for kind, lbl, wid in self._entries:
+            if kind == "block":
+                if c != 0:
+                    r += 1
+                    c = 0
+                if lbl is not None:
+                    self._grid.addWidget(lbl, r, 0, 1, total_span)
+                    r += 1
+                self._grid.addWidget(wid, r, 0, 1, total_span)
+                r += 1
+                continue
+            if kind == "full_field":
+                if c != 0:
+                    r += 1
+                    c = 0
+                assert lbl is not None
+                self._grid.addWidget(lbl, r, 0, 1, 1)
+                self._grid.addWidget(wid, r, 1, 1, max(1, total_span - 1))
+                r += 1
+                continue
+            if kind == "bool":
+                self._grid.addWidget(wid, r, c * 2, 1, 2)
+            else:
+                assert lbl is not None
+                self._grid.addWidget(lbl, r, c * 2, 1, 1)
+                self._grid.addWidget(wid, r, c * 2 + 1, 1, 1)
+            c += 1
+            if c >= cols:
+                c = 0
+                r += 1
+        self._grid.activate()
+        self.updateGeometry()
+
+
+class ResponsiveTableAdapter(QObject):
+    """为 QTableWidget 强制禁用横向滚动条，并按视口实时宽度按比例分配列宽 + 自动多行撑高行高。"""
+
+    def __init__(
+        self,
+        table: QTableWidget,
+        col_specs: Sequence[tuple[int, int]],
+        *,
+        min_row_h: int = 26,
+    ) -> None:
+        super().__init__(table)
+        self._table = table
+        self._specs = [(max(20, int(mn)), max(1, int(wt))) for mn, wt in col_specs]
+        self._min_row_h = max(18, int(min_row_h))
+        self._in_reflow = False
+        self._pending = False
+
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.setWordWrap(True)
+        table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        hdr = table.horizontalHeader()
+        hdr.setStretchLastSection(False)
+        for ci in range(min(table.columnCount(), len(self._specs))):
+            hdr.setSectionResizeMode(ci, QHeaderView.ResizeMode.Interactive)
+        table.viewport().installEventFilter(self)
+        self.schedule_reflow()
+
+    def set_specs(self, col_specs: Sequence[tuple[int, int]]) -> None:
+        self._specs = [(max(20, int(mn)), max(1, int(wt))) for mn, wt in col_specs]
+        hdr = self._table.horizontalHeader()
+        for ci in range(min(self._table.columnCount(), len(self._specs))):
+            hdr.setSectionResizeMode(ci, QHeaderView.ResizeMode.Interactive)
+        self.schedule_reflow()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        try:
+            if watched is self._table.viewport() and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+                self.schedule_reflow()
+        except RuntimeError:
+            return False
+        return super().eventFilter(watched, event)
+
+    def schedule_reflow(self) -> None:
+        if self._pending:
+            return
+        self._pending = True
+        QTimer.singleShot(0, self.reflow)
+
+    def reflow(self) -> None:
+        self._pending = False
+        if self._in_reflow or not self._specs:
+            return
+        try:
+            vp = self._table.viewport()
+            if vp is None:
+                return
+            vp_w = vp.width()
+            n = min(self._table.columnCount(), len(self._specs))
+        except RuntimeError:
+            return
+        if vp_w <= 20 or n <= 0:
+            return
+        self._in_reflow = True
+        try:
+            specs = self._specs[:n]
+            total_min = sum(mn for mn, _ in specs)
+            total_wt = sum(wt for _, wt in specs)
+            if total_min >= vp_w:
+                widths = [max(16, int(vp_w * mn / max(1, total_min))) for mn, _ in specs]
+            else:
+                extra = vp_w - total_min
+                widths = [mn + int(extra * wt / max(1, total_wt)) for mn, wt in specs]
+            rem = vp_w - sum(widths)
+            if rem != 0:
+                max_idx = max(range(n), key=lambda i: specs[i][1])
+                widths[max_idx] = max(16, widths[max_idx] + rem)
+            for ci, w in enumerate(widths):
+                if self._table.columnWidth(ci) != w:
+                    self._table.setColumnWidth(ci, w)
+            self.reflow_rows_only()
+        finally:
+            self._in_reflow = False
+
+    def reflow_rows_only(self) -> None:
+        if self._table.rowCount() <= 0:
+            return
+        self._table.resizeRowsToContents()
+        for r in range(self._table.rowCount()):
+            if self._table.rowHeight(r) < self._min_row_h:
+                self._table.setRowHeight(r, self._min_row_h)
+
+
+def configure_wrap_table(
+    table: QTableWidget,
+    col_specs: Sequence[tuple[int, int]],
+    *,
+    min_row_h: int = 26,
+) -> ResponsiveTableAdapter:
+    """将 QTableWidget 配置为零横滚、比例自适应列宽、单元格自动多行换行的响应式表格。"""
+    return ResponsiveTableAdapter(table, col_specs, min_row_h=min_row_h)

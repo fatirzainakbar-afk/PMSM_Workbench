@@ -283,6 +283,16 @@ class VirtualPMSMBoard:
         self.state: int = 4          # READY
         self.quiescent: int = 1
         self.fault_code: int = 0
+        self.fault_snap: dict[int, int] = {
+            mt.REG_SYS_FAULT_META: 0,
+            mt.REG_SYS_FAULT_FIRST: 0,
+            mt.REG_SYS_FAULT_SPD_FBK: 0,
+            mt.REG_SYS_FAULT_SPD_REF: 0,
+            mt.REG_SYS_FAULT_IQ_FBK: 0,
+            mt.REG_SYS_FAULT_IQ_REF: 0,
+            mt.REG_SYS_FAULT_VBUS: 0,
+            mt.REG_SYS_FAULT_AUX: 0,
+        }
         self.run_cmd: int = 0
         self.ctrl_mode: int = 2      # VELOCITY
         self.telem_group: int = 0
@@ -457,6 +467,21 @@ class VirtualPMSMBoard:
 
     def inject_fault(self, mask: int = 0x0004) -> None:
         with self._lock:
+            if self.fault_code == 0 and mask != 0:
+                align = 2 if self.spec.sensor_type != 0 else 0
+                meta = 1 | ((self.state & 0xFF) << 8) | ((self.ctrl_mode & 0xFF) << 16) | ((align & 0xFF) << 24)
+                temp_dc = int(round(self.temp_c * 10.0)) & 0xFFFF
+                elec_u16 = int(self.elec_angle_ticks) & 0xFFFF
+                self.fault_snap = {
+                    mt.REG_SYS_FAULT_META: meta,
+                    mt.REG_SYS_FAULT_FIRST: mask & 0xFFFFFFFF,
+                    mt.REG_SYS_FAULT_SPD_FBK: mt.float_to_q16(self.spd_pu) & 0xFFFFFFFF,
+                    mt.REG_SYS_FAULT_SPD_REF: mt.float_to_q16(self.spd_target_pu) & 0xFFFFFFFF,
+                    mt.REG_SYS_FAULT_IQ_FBK: mt.float_to_q16(self.iq_fbk_pu) & 0xFFFFFFFF,
+                    mt.REG_SYS_FAULT_IQ_REF: mt.float_to_q16(self.iq_ref_pu) & 0xFFFFFFFF,
+                    mt.REG_SYS_FAULT_VBUS: mt.float_to_q16(self.vbus_pu) & 0xFFFFFFFF,
+                    mt.REG_SYS_FAULT_AUX: temp_dc | (elec_u16 << 16),
+                }
             self.fault_code |= mask
             self.run_cmd = 0
             self.state = 7  # FAULT
@@ -467,6 +492,8 @@ class VirtualPMSMBoard:
             if self.state != 7:
                 return False
             self.fault_code = 0
+            self.fault_snap[mt.REG_SYS_FAULT_META] = 0
+            self.fault_snap[mt.REG_SYS_FAULT_FIRST] = 0
             self.state = 4 if self.quiescent else 6
             self._emit_log("[I][FSM] Fault cleared -> READY")
             return True
@@ -647,6 +674,10 @@ class VirtualPMSMBoard:
                 return _EXC_OK, sys_map[addr] & 0xFFFFFFFF
             return _EXC_ILLEGAL_ADDR, 0
 
+        # 0xFE30..0xFE3E 首因故障冻结黑匣子快照区 (8 × U32 = 16 regs, RO)
+        if mt.REG_SYS_FAULT_BASE <= addr <= mt.REG_SYS_FAULT_AUX:
+            return _EXC_OK, self.fault_snap.get(addr, 0) & 0xFFFFFFFF
+
         # 0xFF00 协议锁
         if addr == mt.REG_LOCK_CTRL:
             return _EXC_OK, self.lock_state
@@ -755,7 +786,7 @@ class VirtualPMSMBoard:
             if addr == mt.REG_TELEM_GROUP:
                 if not self._has_data_telem():
                     return _EXC_ILLEGAL_ADDR
-                if val != 0 and val not in tp.TELEM_SCHEMAS:
+                if val != 0 and tp.resolve_telem_schema(val, profile=self.od_profile) is None:
                     return _EXC_ILLEGAL_VAL
                 self.telem_group = val
                 self._emit_log(f"[I][TELEM] TELEM_GROUP -> {val}")
@@ -1028,8 +1059,12 @@ class VirtualPMSMBoard:
         ib = self.iq_fbk_pu * math.cos(e_deg_rad - 2.0 * math.pi / 3.0)
         ic = -(ia + ib)
 
-        flags = (self.state & 0x07) | (0x80 if abs(self.spd_pu) > 0.01 else 0x00)
-        if group_id == 16:  # BIN_ADRC / BIN_CTRL (12ch 32B, 统一 <11hH 线缆格式)
+        obs_mode = 1 if abs(self.spd_pu) > 0.01 else 0
+        obs_flags = (self.state & 0x0F) | ((obs_mode & 0x03) << 4) | (0x80 if obs_mode == 1 else 0x00)
+        sc = tp.resolve_telem_schema(group_id, profile=self.od_profile)
+        code = sc.code if sc is not None else ""
+
+        if group_id == 16:  # BIN_ADRC / BIN_CTRL (12ch 32B, 统一 obs_v2 flags)
             payload = struct.pack(
                 "<11hH",
                 _clamp_i16(self.spd_target_pu * tp.Q14_SCALE),
@@ -1045,32 +1080,10 @@ class VirtualPMSMBoard:
                 _clamp_i16(self.ud_ref_pu * tp.Q14_SCALE),
                 _clamp_u16(self.elec_angle_ticks),
             )
-            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 16, flags) + payload
+            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 16, obs_flags) + payload
             return body + struct.pack("<H", tp.crc16_modbus(body))
 
-        if group_id == 17:  # BIN_HALL_GEO
-            sector = int((self.elec_angle_ticks % 65536.0) // (65536.0 / 6.0)) % 6
-            step_per = int(max(40, min(65000, 12000.0 / max(0.05, abs(self.spd_pu)))))
-            step_el = int((self.elec_angle_ticks % (65536.0 / 6.0)) / (65536.0 / 6.0) * step_per)
-            hdir = 1 if self.spd_pu >= 0.0 else -1
-            payload = struct.pack(
-                "<2I2H5hBb",
-                step_per,
-                step_el,
-                _clamp_u16(self.elec_angle_ticks),
-                _clamp_u16(self.mech_angle_ticks),
-                _clamp_i16(self.spd_pu * tp.Q14_SCALE),
-                _clamp_i16(self.spd_obs_pu * tp.Q14_SCALE),
-                _clamp_i16(self.dist_obs_pu * tp.Q14_SCALE),
-                _clamp_i16(self.iq_ref_pu * tp.Q14_SCALE),
-                _clamp_i16(self.iq_fbk_pu * tp.Q14_SCALE),
-                sector,
-                hdir,
-            )
-            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 17, flags) + payload
-            return body + struct.pack("<H", tp.crc16_modbus(body))
-
-        if group_id == 18:  # BIN_FOC_INNER
+        if group_id == 17:  # BIN_INNER (12ch 32B, 统一 obs_v2 flags)
             pwm_a = _clamp_u16(2000.0 + 1500.0 * math.sin(e_deg_rad))
             pwm_b = _clamp_u16(2000.0 + 1500.0 * math.sin(e_deg_rad - 2.0 * math.pi / 3.0))
             pwm_c = _clamp_u16(2000.0 + 1500.0 * math.sin(e_deg_rad + 2.0 * math.pi / 3.0))
@@ -1089,10 +1102,71 @@ class VirtualPMSMBoard:
                 pwm_b,
                 pwm_c,
             )
-            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 18, flags) + payload
+            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 17, obs_flags) + payload
             return body + struct.pack("<H", tp.crc16_modbus(body))
 
-        # JustFloat 4ch (1..6, Q16 标定 float32 + tail 00 00 80 7F)
+        if code == "bin_hall_geo":  # 板级自定义 BIN_HALL_GEO (hall_v1 flags)
+            sector = int((self.elec_angle_ticks % 65536.0) // (65536.0 / 6.0)) % 6
+            hall_flags = (self.state & 0x07) | (((sector + 1) & 0x07) << 3) | (0x80 if obs_mode == 1 else 0x00)
+            step_foc_ticks = float(self.spec.foc_freq_hz) / max(1.0, abs(self.spd_pu) * (self.spec.spd_base_rpm / 60.0) * 6.0 * self.spec.pole_pairs)
+            step_per_q8 = int(max(256, min(0x7FFFFFFF, round(step_foc_ticks * 256.0))))
+            step_el_q8 = int((self.elec_angle_ticks % (65536.0 / 6.0)) / (65536.0 / 6.0) * step_per_q8)
+            hdir = 1 if self.spd_pu >= 0.0 else -1
+            payload = struct.pack(
+                "<2I2H5hBb",
+                step_per_q8,
+                step_el_q8,
+                _clamp_u16(self.elec_angle_ticks),
+                _clamp_u16(self.mech_angle_ticks),
+                _clamp_i16(self.spd_pu * tp.Q14_SCALE),
+                _clamp_i16(self.spd_obs_pu * tp.Q14_SCALE),
+                _clamp_i16(self.dist_obs_pu * tp.Q14_SCALE),
+                _clamp_i16(self.iq_ref_pu * tp.Q14_SCALE),
+                _clamp_i16(self.iq_fbk_pu * tp.Q14_SCALE),
+                sector,
+                hdir,
+            )
+            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, group_id, hall_flags) + payload
+            return body + struct.pack("<H", tp.crc16_modbus(body))
+
+        if code == "bin_cb_adrc":
+            payload = struct.pack(
+                "<10h2H",
+                _clamp_i16(self.spd_target_pu * tp.Q14_SCALE),
+                _clamp_i16((self.spd_pu + n) * tp.Q14_SCALE),
+                _clamp_i16((self.spd_pu + n * 0.3) * tp.Q14_SCALE),
+                _clamp_i16((self.spd_obs_pu + n * 0.5) * tp.Q14_SCALE),
+                _clamp_i16(self.dist_obs_pu * tp.Q14_SCALE),
+                _clamp_i16(self.spd_pu * tp.Q14_SCALE),
+                _clamp_i16(self.iq_ref_pu * tp.Q14_SCALE),
+                _clamp_i16((self.iq_fbk_pu + n) * tp.Q14_SCALE),
+                _clamp_i16((self.id_fbk_pu + n) * tp.Q14_SCALE),
+                _clamp_i16(self.uq_ref_pu * tp.Q14_SCALE),
+                _clamp_u16(self.elec_angle_ticks),
+                _clamp_u16(self.elec_angle_ticks),
+            )
+            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, group_id, obs_flags) + payload
+            return body + struct.pack("<H", tp.crc16_modbus(body))
+
+        if code == "bin_cb_enc_cal":
+            payload = struct.pack(
+                "<2I4H3h2B",
+                5120,
+                2560,
+                _clamp_u16(self.elec_angle_ticks),
+                _clamp_u16(self.elec_angle_ticks),
+                _clamp_u16(self.mech_angle_ticks),
+                _clamp_u16(self.mech_angle_ticks),
+                _clamp_i16((self.spd_pu + n) * tp.Q14_SCALE),
+                _clamp_i16((self.spd_pu + n * 0.3) * tp.Q14_SCALE),
+                _clamp_i16(self.spd_pu * tp.Q14_SCALE),
+                0,
+                2,
+            )
+            body = struct.pack("<2BHBB", 0xAA, 0x55, seq, group_id, obs_flags) + payload
+            return body + struct.pack("<H", tp.crc16_modbus(body))
+
+        # JustFloat 4ch (1..5 标准组 + 8..15 板级自定义组)
         if group_id == 1:
             vals = (self.spd_target_pu * 65536.0, (self.spd_pu + n) * 65536.0, self.spd_obs_pu * 65536.0, self.dist_obs_pu * 65536.0)
         elif group_id == 2:
@@ -1108,9 +1182,13 @@ class VirtualPMSMBoard:
                 2000.0 + 1500.0 * math.sin(e_deg_rad + 2.0 * math.pi / 3.0),
                 self.vbus_pu * 65536.0,
             )
+        elif code == "jf_cb_spd_gt":
+            vals = (self.spd_target_pu * 65536.0, (self.spd_pu + n) * 65536.0, self.spd_obs_pu * 65536.0, self.spd_pu * 65536.0)
+        elif code == "jf_cb_enc_gt":
+            vals = (self.elec_angle_ticks, self.elec_angle_ticks, 0.0, 5120.0)
         else:
             sector = float(int((self.elec_angle_ticks % 65536.0) // (65536.0 / 6.0)) % 6)
-            vals = (sector, 1000.0, self.elec_angle_ticks, self.mech_angle_ticks)
+            vals = (sector, 5120.0, self.elec_angle_ticks, self.mech_angle_ticks)
         return struct.pack("<4f", *vals) + tp.JUSTFLOAT_TAIL
 
     def _data_loop(self) -> None:

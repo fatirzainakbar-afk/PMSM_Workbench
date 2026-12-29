@@ -199,7 +199,7 @@ typedef struct
 {
     uint32_t RunCmd;         /**< 0x0100 0=停, 1=启 */
     uint32_t CtrlMode;       /**< 0x0104 PMSM_WB_CtrlMode_e */
-    uint32_t TelemGroup;     /**< 0x0106 0=关, 1..6=JustFloat, 16..18=BIN32 */
+    uint32_t TelemGroup;     /**< 0x0106 0=关, 1..5=标准JF, 8..15=板级JF, 16..19=标准BIN32, 32..63=板级BIN32 */
     int32_t  SpdTarget_q16;  /**< 0x0108 */
     int32_t  PosTarget_ticks;/**< 0x010A */
     int32_t  IdShadow_q16;   /**< 0x010E */

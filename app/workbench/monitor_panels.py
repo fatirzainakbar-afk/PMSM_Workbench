@@ -48,6 +48,7 @@ from workbench.ui_utils import (  # noqa: E402
     DeviceBoundCombo,
     DeviceBoundSlider,
     DeviceBoundSpinBox,
+    set_style_cached,
 )
 
 
@@ -67,6 +68,7 @@ class QuickControlRail(QWidget):
         self._write_reg = write_reg_fn
         self._write_vectors = write_vectors_fn
         self._sync_mode_addr: int | None = None
+        self._fault_active: bool = False
 
         self.setMinimumWidth(235)
         self.setMaximumWidth(320)
@@ -98,13 +100,13 @@ class QuickControlRail(QWidget):
 
         self.btn_en = QPushButton("▶ 使能")
         self.btn_en.clicked.connect(lambda: self._write_reg(mt.REG_RUN_CMD, 1, "使能 (RUN_CMD=1)"))
-        btn_dis = QPushButton("■ 停机")
-        btn_dis.clicked.connect(lambda: self._write_reg(mt.REG_RUN_CMD, 0, "停机 (RUN_CMD=0)"))
-        btn_clr = QPushButton("清故障")
-        btn_clr.clicked.connect(lambda: self._write_reg(mt.REG_FAULT_CLR, 1, "清故障 (FAULT_CLR=1)"))
+        self.btn_dis = QPushButton("■ 停机")
+        self.btn_dis.clicked.connect(lambda: self._write_reg(mt.REG_RUN_CMD, 0, "停机 (RUN_CMD=0)"))
+        self.btn_clr = QPushButton("清故障")
+        self.btn_clr.clicked.connect(lambda: self._write_reg(mt.REG_FAULT_CLR, 1, "清故障 (FAULT_CLR=1)"))
         rg.addWidget(self.btn_en, 0, 0)
-        rg.addWidget(btn_dis, 0, 1)
-        rg.addWidget(btn_clr, 0, 2)
+        rg.addWidget(self.btn_dis, 0, 1)
+        rg.addWidget(self.btn_clr, 0, 2)
 
         self._lbl_ctrl_mode = QLabel("模式:")
         rg.addWidget(self._lbl_ctrl_mode, 1, 0)
@@ -136,7 +138,7 @@ class QuickControlRail(QWidget):
         for k, v in mt.SPD_SYNC_MODE_NAMES.items():
             self.cb_sync_mode.addItem(f"{k}:{v}", k)
         self.cb_sync_mode.sync_confirmed(2, force=True)
-        self.cb_sync_mode.setToolTip("选中经 CMD 下发 Hall 观测同步核，仅非运行态允许切换")
+        self.cb_sync_mode.setToolTip("选中经 CMD 下发观测输入同步核，仅非运行态允许切换")
         self.cb_sync_mode.set_commit_handler(self._commit_sync_mode)
         rg.addWidget(self.cb_sync_mode, 3, 1, 1, 2)
         lay.addWidget(run_box)
@@ -227,6 +229,27 @@ class QuickControlRail(QWidget):
             f"QPushButton {{ text-align:left; padding:4px 8px; color:{t.text_accent}; }}"
             f"QPushButton:disabled {{ color:{t.disabled_fg}; }}"
         )
+        self._refresh_fault_btn_style(t)
+
+    def _refresh_fault_btn_style(self, t: ThemeTokens | None = None) -> None:
+        th = current_theme() if t is None else t
+        if self._fault_active:
+            set_style_cached(
+                self.btn_clr,
+                (th.mode, "fault_active"),
+                f"QPushButton {{ background-color:{th.pill_state_fault_bg}; color:{th.pill_state_fault_fg}; "
+                f"font-weight:700; border:1px solid {th.err_border}; }}"
+                f"QPushButton:disabled {{ background-color:{th.disabled_bg}; color:{th.disabled_fg}; border-color:{th.disabled_border}; }}",
+            )
+        else:
+            set_style_cached(self.btn_clr, (th.mode, "normal"), "")
+
+    def set_fault_active(self, active: bool) -> None:
+        """存在锁存故障时高亮提示「清故障」按钮（不隐藏启停键，保证安全常驻）。"""
+        flag = bool(active)
+        if flag != self._fault_active:
+            self._fault_active = flag
+            self._refresh_fault_btn_style()
 
     def apply_capabilities(self, caps: Any) -> int | None:
         """按统一 SessionCapabilities 投影快捷控制栏：固件未声明的能力整行/整区直接隐出。"""
@@ -251,7 +274,7 @@ class QuickControlRail(QWidget):
         self.cb_sync_mode.setEnabled(ui.show_sync_mode_row)
         if ui.show_sync_mode_row and self._sync_mode_addr is not None:
             self.cb_sync_mode.setToolTip(
-                f"选中经 CMD 下发 Hall 观测同步核 (0x{self._sync_mode_addr:04X})，仅非运行态允许切换"
+                f"选中经 CMD 下发观测输入同步核 (0x{self._sync_mode_addr:04X})，仅非运行态允许切换"
             )
 
         self._spd_box.setVisible(ui.show_speed_box)
@@ -310,7 +333,7 @@ class QuickControlRail(QWidget):
     def _commit_sync_mode(self, val: Any, txt: str) -> bool:
         if self._sync_mode_addr is None:
             return False
-        return self._write_reg(self._sync_mode_addr, int(val), f"Hall 同步核 ({txt})")
+        return self._write_reg(self._sync_mode_addr, int(val), f"观测同步核 ({txt})")
 
     def _commit_spd_target(self, val_pu: float) -> bool:
         ok = self._write_reg(mt.REG_SPD_TARGET, mt.float_to_q16(val_pu), f"速度目标 {val_pu:+.3f} PU")

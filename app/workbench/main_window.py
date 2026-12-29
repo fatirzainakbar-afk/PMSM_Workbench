@@ -632,7 +632,10 @@ class MainWindow(QMainWindow):
             self._welcome_card.set_collapsed_mode(any_avail)
 
     def _on_pick_offline_npz(self) -> None:
-        default_dir = str(ap.measurements_dir())
+        ident = self._board_identity
+        btag = ident.board_tag_str if (ident is not None and ident.board_tag_str) else ""
+        bdir = ap.board_archive_dir(btag, create=False) if btag else ap.measurements_dir()
+        default_dir = str(bdir if bdir.is_dir() else ap.measurements_dir())
         fn, _ = QFileDialog.getOpenFileName(self, "载入历史录波 .npz 离线复盘", default_dir, "NumPy Archive (*.npz)")
         if fn:
             self.scope_tab.load_npz_file(fn)
@@ -689,6 +692,7 @@ class MainWindow(QMainWindow):
         self._reboot_in_progress = False
         self._board_identity = None
         self.channel_bar.reset_offline_pills()
+        self.quick_rail.set_fault_active(False)
 
     def _recompute_capabilities(self) -> SessionCapabilities:
         """统一能力解析与广播中枢：同时驱动 L1 内部通信链路门控与 L3 全部视图组件显隐。"""
@@ -1226,6 +1230,7 @@ class MainWindow(QMainWindow):
                 nvm_state=sample.nvm_state if (sample.od_epoch > 0 and self._session_caps.engine.poll_nvm_state) else None,
             )
             self.channel_bar.update_live_sample(sample)
+            self.quick_rail.set_fault_active(sample.fault != 0)
 
         cockpit = bundle.get("cockpit")
         if (
@@ -1287,12 +1292,18 @@ class MainWindow(QMainWindow):
             if ok_z4 and ident is not None:
                 out["identity"] = ident
                 out["sensor_type"] = ident.sensor_type
-            if targets:
-                batch = self.modbus.read_u32_batch([a for _, a in targets])
+            batch_addrs = [a for _, a in targets]
+            if mt.REG_IQ_PULL_LIM not in batch_addrs:
+                batch_addrs.append(mt.REG_IQ_PULL_LIM)
+            if batch_addrs:
+                batch = self.modbus.read_u32_batch(batch_addrs)
                 for key, addr in targets:
                     ok, u32, _, _ = batch.get(addr, (False, None, None, ""))
                     if ok and u32 is not None:
                         out[key] = u32
+                ok_iq, u32_iq, _, _ = batch.get(mt.REG_IQ_PULL_LIM, (False, None, None, ""))
+                if ok_iq and u32_iq is not None:
+                    out["iq_pull_lim_pu"] = mt.u32_to_s32(u32_iq) / 65536.0
             if out:
                 try:
                     self.sig_board_synced.emit(out)
@@ -1333,6 +1344,8 @@ class MainWindow(QMainWindow):
             self._recompute_capabilities()
             if ident.foc_freq_hz > 0:
                 self.telem.configure_stream(fs_foc_hz=float(ident.foc_freq_hz), clear_ring=False)
+        if "iq_pull_lim_pu" in cfg:
+            self.bench_tab.set_iq_pull_lim_pu(float(cfg["iq_pull_lim_pu"]))
         self._apply_cockpit_mirror(cfg)
         tg = int(cfg["telem_group"]) if "telem_group" in cfg else -1
         tag = f"{ident.board_tag_str} {ident.fw_ver_str} ({ident.foc_freq_hz // 1000} kHz)" if isinstance(ident, bc.SysIdentity) else "板卡"
@@ -1382,11 +1395,11 @@ class MainWindow(QMainWindow):
 
         if ok1 and ok2:
             if write_group and write_div:
-                gname = mt.TELEM_GROUP_NAMES.get(group_id, "")
+                gname = tp.describe_telem_group(group_id, profile=self._board_profile)
                 self.cli_widget.log_ui_action(f"telem {group_id} ; div {div}", True, f"遥测组={group_id}({gname}), 分频={div}")
                 self.statusBar().showMessage(f"✓ 板卡已切至遥测组 {group_id} ({gname}), div={div}")
             elif write_group:
-                gname = mt.TELEM_GROUP_NAMES.get(group_id, "")
+                gname = tp.describe_telem_group(group_id, profile=self._board_profile)
                 self.cli_widget.log_ui_action(f"telem {group_id}", True, f"遥测组={group_id}({gname})")
                 self.statusBar().showMessage(
                     "✓ 已关闭板卡遥测输出 (0x0106=0)" if group_id == 0 else f"✓ 板卡已切至遥测组 {group_id} ({gname})"

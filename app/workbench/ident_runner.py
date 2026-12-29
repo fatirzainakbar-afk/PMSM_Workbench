@@ -40,8 +40,8 @@ MODE_VELOCITY = 2
 MODE_VOLTAGE = 4
 MODE_LOCK_AXIS = 6
 
-GROUP_BIN_ADRC = 16
-GROUP_BIN_FOC_INNER = 18
+STD_GROUP_BIN_CTRL = 16
+STD_GROUP_BIN_INNER = 17
 
 
 class IdentAbortError(Exception):
@@ -248,22 +248,55 @@ class ParamIdentRunner:
                     return
             time.sleep(0.05)
 
-    def _prepare_stream(self, group_id: int, div: int, timeout_s: float = 1.5) -> tp.TelemSchema:
+    def _resolve_inner_group_id(self) -> int:
+        return tp.resolve_telem_role("inner", profile=self._telem.board_profile, default=STD_GROUP_BIN_INNER)
+
+    def _resolve_ctrl_group_id(self) -> int:
+        return tp.resolve_telem_role("ctrl", profile=self._telem.board_profile, default=STD_GROUP_BIN_CTRL)
+
+    def _prepare_stream(
+        self,
+        group_id: int,
+        div: int,
+        timeout_s: float = 1.5,
+        *,
+        fallback_group_id: int | None = None,
+    ) -> tp.TelemSchema:
+        profile = self._telem.board_profile
+        active_gid = int(group_id)
         schema = tp.resolve_telem_schema(
-            group_id,
+            active_gid,
             sensor_type=self._telem.sensor_type,
             has_adrc=self._telem.has_adrc,
-        ) or tp.TELEM_SCHEMAS[group_id]
+            profile=profile,
+        ) or tp.STANDARD_TELEM_SCHEMAS[STD_GROUP_BIN_CTRL]
         self._telem.begin_reconfig()
         try:
             self._write_u32(mt.REG_TELEM_DIV, div, f"TELEM_DIV={div}")
-            self._write_u32(mt.REG_TELEM_GROUP, group_id, f"TELEM_GROUP={group_id}")
+            try:
+                self._write_u32(mt.REG_TELEM_GROUP, active_gid, f"TELEM_GROUP={active_gid}")
+            except IdentAbortError as exc:
+                if (
+                    exc.exc_code == 0x03
+                    and fallback_group_id is not None
+                    and int(fallback_group_id) != active_gid
+                ):
+                    active_gid = int(fallback_group_id)
+                    schema = tp.resolve_telem_schema(
+                        active_gid,
+                        sensor_type=self._telem.sensor_type,
+                        has_adrc=self._telem.has_adrc,
+                        profile=profile,
+                    ) or tp.STANDARD_TELEM_SCHEMAS[STD_GROUP_BIN_CTRL]
+                    self._write_u32(mt.REG_TELEM_GROUP, active_gid, f"TELEM_GROUP={active_gid}")
+                else:
+                    raise
         except Exception:
             self._telem.cancel_reconfig()
             raise
         self._telem.flush_rx()
         self._telem.configure_stream(
-            schema_id=group_id,
+            schema_id=active_gid,
             fs_foc_hz=self._scale.foc_freq_hz,
             div=div,
             clear_ring=True,
@@ -272,10 +305,12 @@ class ParamIdentRunner:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             self._check_abort("wait_telem_stream")
+            if not self._telem.is_connected():
+                raise IdentAbortError("USB-CDC 遥测串口已断开")
             if self._telem.frame_counter() > base_cnt:
                 return schema
             time.sleep(0.015)
-        raise IdentAbortError(f"{timeout_s:.1f} s 内未收到 DATA 通道遥测帧 (组={group_id}, 分频={div})，请检查 USB-CDC 连接")
+        raise IdentAbortError(f"{timeout_s:.1f} s 内未收到 DATA 通道遥测帧 (组={active_gid}, 分频={div})，请检查 USB-CDC 连接")
 
     def _wait_guarded(
         self,
@@ -378,10 +413,15 @@ class ParamIdentRunner:
         self._cb.on_stage_status("阶段 1/3：静止锁轴多台阶直流辨识 (Rs / Vdead)")
         vbus_pu = self._ensure_ready_and_quiescent()
         vbus_v = vbus_pu * self._scale.vbase_v
-        self._cb.on_log(f"[Stage 1] 板卡就绪 (Vbus≈{vbus_v:.1f} V)，切换 LOCK_AXIS (0°) 与组 18 高速遥测...")
+        inner_gid = self._resolve_inner_group_id()
+        self._cb.on_log(f"[Stage 1] 板卡就绪 (Vbus≈{vbus_v:.1f} V)，切换 LOCK_AXIS (0°) 与内环组 {inner_gid} 高速遥测...")
 
         div = 1
-        schema = self._prepare_stream(GROUP_BIN_FOC_INNER, div=div)
+        schema = self._prepare_stream(
+            inner_gid,
+            div=div,
+            fallback_group_id=(STD_GROUP_BIN_INNER if inner_gid != STD_GROUP_BIN_INNER else None),
+        )
         self._write_u32(mt.REG_CTRL_MODE, MODE_LOCK_AXIS, "CTRL_MODE=LOCK_AXIS")
         self._set_udq(0.0, 0.0)
         self._write_u32(mt.REG_RUN_CMD, 1, "RUN_CMD=1")
@@ -523,7 +563,12 @@ class ParamIdentRunner:
         )
 
         div = 1
-        schema = self._prepare_stream(GROUP_BIN_FOC_INNER, div=div)
+        inner_gid = self._resolve_inner_group_id()
+        schema = self._prepare_stream(
+            inner_gid,
+            div=div,
+            fallback_group_id=(STD_GROUP_BIN_INNER if inner_gid != STD_GROUP_BIN_INNER else None),
+        )
         self._write_u32(mt.REG_CTRL_MODE, MODE_LOCK_AXIS, "CTRL_MODE=LOCK_AXIS")
         self._set_udq(0.0, 0.0)
         self._write_u32(mt.REG_RUN_CMD, 1, "RUN_CMD=1")
@@ -689,7 +734,9 @@ class ParamIdentRunner:
         rs_pu = res1.rs_param.pu_val
         vd_pu = max(0.0, res1.vdead_param.pu_val)
         div = 2 if self._scale.foc_freq_hz >= 10000.0 else 1
-        schema = self._prepare_stream(GROUP_BIN_ADRC, div=div)
+        ctrl_gid = self._resolve_ctrl_group_id()
+        alt_gid = STD_GROUP_BIN_CTRL if ctrl_gid != STD_GROUP_BIN_CTRL else None
+        schema = self._prepare_stream(ctrl_gid, div=div, fallback_group_id=alt_gid)
 
         self._write_u32(mt.REG_CTRL_MODE, MODE_VOLTAGE, "CTRL_MODE=VOLTAGE")
         self._set_udq(0.0, 0.0)
@@ -842,7 +889,12 @@ class ParamIdentRunner:
         )
 
         div = 1
-        schema = self._prepare_stream(GROUP_BIN_FOC_INNER, div=div)
+        inner_gid = self._resolve_inner_group_id()
+        schema = self._prepare_stream(
+            inner_gid,
+            div=div,
+            fallback_group_id=(STD_GROUP_BIN_INNER if inner_gid != STD_GROUP_BIN_INNER else None),
+        )
         self._write_u32(mt.REG_CTRL_MODE, MODE_TORQUE, "CTRL_MODE=TORQUE")
         self._set_idq(0.0, 0.0)
         self._write_u32(mt.REG_RUN_CMD, 1, "RUN_CMD=1")
@@ -915,7 +967,9 @@ class ParamIdentRunner:
         )
 
         div = 1 if self._scale.foc_freq_hz <= 20000.0 else 2
-        schema = self._prepare_stream(GROUP_BIN_ADRC, div=div)
+        ctrl_gid = self._resolve_ctrl_group_id()
+        alt_gid = STD_GROUP_BIN_CTRL if ctrl_gid != STD_GROUP_BIN_CTRL else None
+        schema = self._prepare_stream(ctrl_gid, div=div, fallback_group_id=alt_gid)
         self._write_u32(mt.REG_CTRL_MODE, MODE_VELOCITY, "CTRL_MODE=VELOCITY")
         w_boot = max(w_min_fw + 0.01, min(w_low, 0.08)) if w_min_fw < 0.08 else w_low
         self._set_spd_target(w_boot)

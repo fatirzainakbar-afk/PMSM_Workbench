@@ -53,7 +53,14 @@ import _od_profile as op  # noqa: E402
 import _telem_proto as tp  # noqa: E402
 from workbench.comm_hub import ModbusService  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
-from workbench.ui_utils import LINK_CMD, decode_caps_summary, diagnose_write_rejection, set_style_cached  # noqa: E402
+from workbench.ui_utils import (  # noqa: E402
+    LINK_CMD,
+    apply_compact_combobox,
+    configure_wrap_table,
+    decode_caps_summary,
+    diagnose_write_rejection,
+    set_style_cached,
+)
 
 _COL_ADDR = 0
 _COL_ZONE = 1
@@ -267,6 +274,7 @@ class OdParamsWidget(QWidget):
         self.btn_unload_profile = QPushButton("卸载")
         self.btn_unload_profile.setToolTip("清空当前已载入的外部业务描述文件")
         self.btn_unload_profile.setEnabled(False)
+        self.btn_unload_profile.setVisible(False)
         self.btn_unload_profile.clicked.connect(self._on_unload_profile_clicked)
         prof_bar.addWidget(self.btn_unload_profile)
 
@@ -279,6 +287,7 @@ class OdParamsWidget(QWidget):
         bar.setSpacing(6)
         bar.addWidget(QLabel("域筛选:"))
         self.cb_zone = QComboBox()
+        apply_compact_combobox(self.cb_zone, min_chars=10, expanding=False)
         self.cb_zone.currentIndexChanged.connect(self._apply_filter)
         bar.addWidget(self.cb_zone)
 
@@ -300,16 +309,12 @@ class OdParamsWidget(QWidget):
         self.tbl_params = QTableWidget(0, 8)
         self.tbl_params.setHorizontalHeaderLabels(["地址", "域", "名称", "类型", "当前权限", "当前值 (Enter 下发)", "状态", "说明"])
         self.tbl_params.setAlternatingRowColors(True)
-        self.tbl_params.verticalHeader().setDefaultSectionSize(28)
-        self.tbl_params.horizontalHeader().setSectionResizeMode(_COL_ADDR, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_params.horizontalHeader().setSectionResizeMode(_COL_ZONE, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_params.horizontalHeader().setSectionResizeMode(_COL_NAME, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_params.horizontalHeader().setSectionResizeMode(_COL_TYPE, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_params.horizontalHeader().setSectionResizeMode(_COL_PERM, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_params.horizontalHeader().setSectionResizeMode(_COL_VAL, QHeaderView.ResizeMode.Interactive)
-        self.tbl_params.horizontalHeader().setSectionResizeMode(_COL_STAT, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_params.horizontalHeader().setSectionResizeMode(_COL_DESC, QHeaderView.ResizeMode.Stretch)
-        self.tbl_params.setColumnWidth(_COL_VAL, 165)
+        self.tbl_params.verticalHeader().setVisible(False)
+        self._params_tbl_adapter = configure_wrap_table(
+            self.tbl_params,
+            [(58, 6), (48, 5), (125, 15), (54, 6), (92, 11), (140, 17), (52, 6), (170, 34)],
+            min_row_h=28,
+        )
 
         self._rebuild_table_rows()
 
@@ -413,6 +418,7 @@ class OdParamsWidget(QWidget):
         finally:
             self._populating = False
         self._apply_filter()
+        self._params_tbl_adapter.schedule_reflow()
 
     def current_profile(self) -> op.OdProfile | None:
         return self._profile
@@ -462,6 +468,7 @@ class OdParamsWidget(QWidget):
             self._profile_status_msg = status_msg or (
                 f"已载入 {profile.board_tag} ({fname}, {len(evaluated)} 项, Hash=0x{profile.schema_hash:08X})"
             )
+            self.btn_unload_profile.setVisible(True)
             self.btn_unload_profile.setEnabled(True)
         else:
             self._evaluated = []
@@ -469,6 +476,7 @@ class OdParamsWidget(QWidget):
             self._param_metas = []
             self._p_box.setTitle("参数字典")
             self._profile_status_msg = status_msg or "未加载业务描述文件 — 连接板卡后自动匹配，或点击「载入描述文件」手动选择"
+            self.btn_unload_profile.setVisible(False)
             self.btn_unload_profile.setEnabled(False)
 
         self._refresh_profile_banner()
@@ -1098,7 +1106,7 @@ class OdParamsWidget(QWidget):
     ) -> None:
         cm_s = mt.CTRL_MODE_NAMES.get(ctrl_mode, str(ctrl_mode)) if ctrl_mode is not None else "?"
         sm_s = mt.STOP_MODE_NAMES.get(stop_mode, str(stop_mode)) if stop_mode is not None else "?"
-        tg_s = f"{telem_group}:{mt.TELEM_GROUP_NAMES.get(telem_group, '?')}" if telem_group is not None else "?"
+        tg_s = f"{telem_group}:{tp.describe_telem_group(telem_group, profile=self._profile)}" if telem_group is not None else "?"
         td_s = f"/{telem_div}" if telem_div is not None else ""
         self.lbl_run_cfg.setText(f"配置: {cm_s} · {sm_s} · 遥测 {tg_s}{td_s}")
 

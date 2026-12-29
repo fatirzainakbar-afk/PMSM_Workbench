@@ -111,7 +111,7 @@ git push origin main --tags
 ```
 
 - 本地手动打包与私有字典注入说明：[`packaging/README.md`](packaging/README.md)
-- 软件四层架构与模块边界说明：[`docs/上位机软件架构说明.md`](docs/上位机软件架构说明.md)
+- 软件四层架构与模块边界说明：[`docs/上位机软件架构说明.md`](docs/上位机软件架构说明.md)（后续固定核心 + 扩展包演进规划见 [`docs/上位机固定核心与扩展包架构蓝图.md`](docs/上位机固定核心与扩展包架构蓝图.md)）
 
 ---
 

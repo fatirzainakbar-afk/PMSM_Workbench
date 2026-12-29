@@ -40,9 +40,6 @@ _NUM_RE = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
 _RAW_BUF_MAX = 65536
 _INT32_FLOAT_BOUND = 2.15e9
 _JF_TAIL_U8 = np.frombuffer(tp.JUSTFLOAT_TAIL, dtype=np.uint8)
-_BIN_SCHEMA_IDS: frozenset[int] = frozenset(
-    sid for sid, sc in tp.TELEM_SCHEMAS.items() if sc.is_binary
-)
 
 
 @dataclass
@@ -337,12 +334,17 @@ class LiveTelemetryEngine:
         self.ring = LiveRingBuffer(capacity=ring_capacity, max_channels=16)
         self._on_disconnected = on_disconnected
         self._lock = threading.Lock()
+        self._ctrl_cond = threading.Condition(self._lock)
         self._ser: Any = None
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
         self._raw_buf = bytearray()
         self._pending_clear = False
-        self._dtype_cache: dict[tuple[int, int | None, bool], np.dtype] = {}
+        self._flush_req_seq = 0
+        self._flush_ack_seq = 0
+        self._pending_dtr = False
+        self._dtype_cache: dict[tuple[int, str, str, str], np.dtype] = {}
+        self._bin_schema_ids: frozenset[int] = frozenset(tp.STD_BIN_IDS)
 
         self.device = ""
         self.baudrate = 115200
@@ -350,9 +352,10 @@ class LiveTelemetryEngine:
         self.fs_foc_hz = 20000.0
         self.div = 1
         self.schema_id = 16
-        self.jf_channels = 4  # JustFloat 通道数 (组 1..6 为 4，通用板卡可调 1..12)
+        self.jf_channels = 4  # JustFloat 通道数 (标准组 1..5 与自定义组 8..15 为 4，通用板卡可调 1..12)
         self.sensor_type: int | None = None
         self.has_adrc = True
+        self.board_profile: Any = None
 
         # seq / 实时时间轴状态
         self._seq_initialized = False
@@ -393,23 +396,49 @@ class LiveTelemetryEngine:
         self._apply_ring_schema()
 
     def _resolve_schema(self, sid: int) -> tp.TelemSchema | None:
-        return tp.resolve_telem_schema(sid, sensor_type=self.sensor_type, has_adrc=self.has_adrc)
+        return tp.resolve_telem_schema(
+            sid,
+            sensor_type=self.sensor_type,
+            has_adrc=self.has_adrc,
+            profile=self.board_profile,
+        )
 
     def _get_bin32_dtype(self, schema: tp.TelemSchema) -> np.dtype:
-        key = (schema.group_id, self.sensor_type, self.has_adrc)
+        key = (schema.group_id, schema.code, schema.payload_fmt, schema.flags_layout)
         dt = self._dtype_cache.get(key)
         if dt is None:
             dt = tp.build_bin32_dtype(schema)
             self._dtype_cache[key] = dt
         return dt
 
-    def set_board_context(self, *, sensor_type: int | None = None, has_adrc: bool = True) -> None:
-        """依据 0xFE0E (传感器类型) 与 0xFE1C (速度环架构) 切换标准遥测组的语义列名与单位。"""
+    def _rebuild_bin_id_set_locked(self) -> None:
+        ids = set(tp.STD_BIN_IDS)
+        cmap = getattr(self.board_profile, "telem_custom_schemas", None)
+        if isinstance(cmap, dict):
+            for sid, sc in cmap.items():
+                if sc.is_binary:
+                    ids.add(int(sid))
+        self._bin_schema_ids = frozenset(ids)
+
+    def set_board_context(
+        self,
+        *,
+        sensor_type: int | None = None,
+        has_adrc: bool = True,
+        profile: Any = None,
+    ) -> None:
+        """依据 0xFE0E (传感器) / 0xFE1C (速度环架构) 与外部 od_profile.json 刷新标准/自定义遥测组解析。"""
         want_adrc = bool(has_adrc)
         with self._lock:
-            changed = (self.sensor_type != sensor_type) or (self.has_adrc != want_adrc)
+            changed = (
+                (self.sensor_type != sensor_type)
+                or (self.has_adrc != want_adrc)
+                or (self.board_profile is not profile)
+            )
             self.sensor_type = sensor_type
             self.has_adrc = want_adrc
+            self.board_profile = profile
+            self._rebuild_bin_id_set_locked()
             if changed:
                 self._dtype_cache.clear()
                 if self.protocol in ("bin32", "justfloat"):
@@ -420,15 +449,15 @@ class LiveTelemetryEngine:
             self.ring.clear()
             return
         if self.protocol == "bin32":
-            schema = self._resolve_schema(self.schema_id) or tp.TELEM_SCHEMAS[16]
-            if self.sensor_type == 4:
-                flag_names = ["main_state", "sensor_code", "z_latched"]
-            elif self.sensor_type in (None, 1):
+            schema = self._resolve_schema(self.schema_id) or tp.STANDARD_TELEM_SCHEMAS[16]
+            if schema.flags_layout == "hall_v1":
                 flag_names = ["main_state", "hall_raw", "new_edge"]
+                flag_units = ["state", "code", "bit"]
             else:
-                flag_names = ["main_state", "sensor_code", "flag_bit6"]
+                flag_names = ["main_state", "obs_mode", "new_edge"]
+                flag_units = ["state", "mode", "bit"]
             names = [f.name for f in schema.fields] + flag_names
-            units = [f.unit for f in schema.fields] + ["state", "code", "bit"]
+            units = [f.unit for f in schema.fields] + flag_units
             self.ring.configure(names, units)
         elif self.protocol == "justfloat":
             schema = self._resolve_schema(self.schema_id)
@@ -560,6 +589,9 @@ class LiveTelemetryEngine:
             self.baudrate = baudrate
             self._raw_buf.clear()
             self._pending_clear = False
+            self._flush_req_seq = 0
+            self._flush_ack_seq = 0
+            self._pending_dtr = False
             self._reconfig_active = False
             self._seq_reset_grace_until = 0.0
             self._seq_initialized = False
@@ -586,6 +618,8 @@ class LiveTelemetryEngine:
 
     def disconnect(self) -> None:
         self._stop_evt.set()
+        with self._ctrl_cond:
+            self._ctrl_cond.notify_all()
         if self._thread is not None and threading.current_thread() is not self._thread:
             self._thread.join(timeout=0.6)
         self._thread = None
@@ -603,27 +637,54 @@ class LiveTelemetryEngine:
 
     def ensure_dtr(self) -> None:
         """对已连接的物理串口/USB-CDC 补发一次 DTR=1，确保板卡侧 USB VCP 链路门控处于就绪态。"""
-        ser = self._ser
-        dev = self.device
-        if ser is None or self._stop_evt.is_set() or tr.is_rtt_endpoint(dev):
-            return
+        with self._ctrl_cond:
+            ser = self._ser
+            dev = self.device
+            if ser is None or self._stop_evt.is_set() or tr.is_rtt_endpoint(dev):
+                return
+            thread = self._thread
+            if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+                self._pending_dtr = True
+                return
         try:
             ser.dtr = True
         except Exception:
             pass
 
     def flush_rx(self) -> None:
-        ser = self._ser
+        """安全清空硬件与软件接收缓冲：读线程存活时交由读线程串行执行，避免跨线程 tcflush 击穿 pyserial read。"""
+        with self._ctrl_cond:
+            self._pending_clear = True
+            thread = self._thread
+            alive = thread is not None and thread.is_alive()
+            if not alive:
+                ser = self._ser
+                self._raw_buf.clear()
+                self._pending_clear = False
+            elif threading.current_thread() is thread:
+                self._flush_req_seq += 1
+                return
+            else:
+                self._flush_req_seq += 1
+                target_seq = self._flush_req_seq
+                deadline = time.monotonic() + 0.08
+                while (
+                    self._flush_ack_seq < target_seq
+                    and not self._stop_evt.is_set()
+                    and self._ser is not None
+                    and self._thread is thread
+                    and thread.is_alive()
+                ):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self._ctrl_cond.wait(timeout=rem)
+                return
         if ser is not None:
             try:
                 ser.reset_input_buffer()
             except Exception:
                 pass
-        with self._lock:
-            self._pending_clear = True
-            if self._thread is None or not self._thread.is_alive():
-                self._raw_buf.clear()
-                self._pending_clear = False
 
     def reset_counters(self) -> None:
         with self._lock:
@@ -754,10 +815,11 @@ class LiveTelemetryEngine:
         bad_crc = 0
 
         # 向量化快路径：对齐帧块（99.9%+ 稳态高频流一次校验整批）
+        bin_ids = self._bin_schema_ids
         fast_ok = False
         if buf[0] == 0xAA and buf[1] == 0x55:
             sid0 = buf[4]
-            if sid0 in _BIN_SCHEMA_IDS:
+            if sid0 in bin_ids:
                 n_cand = n // tp.BIN_FRAME_BYTES
                 if n_cand >= 1:
                     byte_len = n_cand * tp.BIN_FRAME_BYTES
@@ -791,7 +853,7 @@ class LiveTelemetryEngine:
                         if tp.crc16_modbus(buf[idx : idx + tp.BIN_BODY_BYTES]) == crc_rx:
                             idx += tp.BIN_FRAME_BYTES
                             continue
-                    if sid in _BIN_SCHEMA_IDS:
+                    if sid in bin_ids:
                         crc_rx = buf[idx + 30] | (buf[idx + 31] << 8)
                         if tp.crc16_modbus(buf[idx : idx + tp.BIN_BODY_BYTES]) == crc_rx:
                             if accepted_sid is None:
@@ -834,7 +896,11 @@ class LiveTelemetryEngine:
                 cur_sid = self.schema_id
                 fs_foc = self.fs_foc_hz
                 div = self.div
-                schema = self._resolve_schema(accepted_sid) or tp.TELEM_SCHEMAS[accepted_sid]
+                schema = self._resolve_schema(accepted_sid)
+                if schema is None:
+                    self._bad_crc += bad_crc
+                    self._resync_bytes += drop_total
+                    return
                 if accepted_sid != cur_sid:
                     self.schema_id = accepted_sid
                     self._seq_initialized = False
@@ -938,10 +1004,18 @@ class LiveTelemetryEngine:
                     _append_rle_str(self._rec_phase_runs, accepted_cnt, ph)
                     self._rec_count += accepted_cnt
 
-            ch_arrays = [f.convert_array(arr[f.name]).astype(np.float32, copy=False) for f in schema.fields]
-            ch_arrays.append((flags & 0x07).astype(np.float32))
-            ch_arrays.append(((flags >> 3) & 0x07).astype(np.float32))
-            ch_arrays.append(((flags >> 6) & 0x01).astype(np.float32))
+            ch_arrays = [
+                f.convert_array(arr[f.name], fs_foc_hz=fs_foc).astype(np.float32, copy=False)
+                for f in schema.fields
+            ]
+            if schema.flags_layout == "hall_v1":
+                ch_arrays.append((flags & 0x07).astype(np.float32))
+                ch_arrays.append(((flags >> 3) & 0x07).astype(np.float32))
+                ch_arrays.append(((flags >> 6) & 0x01).astype(np.float32))
+            else:
+                ch_arrays.append((flags & 0x0F).astype(np.float32))
+                ch_arrays.append(((flags >> 4) & 0x03).astype(np.float32))
+                ch_arrays.append(((flags >> 6) & 0x01).astype(np.float32))
             if clear_ring_for_reset:
                 self.ring.clear()
             self.ring.append_batch(t_arr, ch_arrays)
@@ -1046,7 +1120,10 @@ class LiveTelemetryEngine:
         use_schema = sc is not None and (not sc.is_binary) and len(sc.fields) == n_ch
         t_arr = t0 + np.arange(m, dtype=np.float64) * dt_s
         if use_schema and sc is not None:
-            ch_arrays = [sc.fields[c].convert_array(mat_f32[:, c].astype(np.float64)).astype(np.float32) for c in range(n_ch)]
+            ch_arrays = [
+                sc.fields[c].convert_array(mat_f32[:, c].astype(np.float64), fs_foc_hz=self.fs_foc_hz).astype(np.float32)
+                for c in range(n_ch)
+            ]
         else:
             ch_arrays = [mat_f32[:, c] for c in range(n_ch)]
         self.ring.append_batch(t_arr, ch_arrays)
@@ -1126,6 +1203,37 @@ class LiveTelemetryEngine:
         else:
             self._feed_csv_ascii(buf, rx_ts)
 
+    def _service_io_requests(self, ser: Any, batch: bytearray) -> bool:
+        """在读线程安全点串行执行排队的 DTR 补发与硬件 RX 清空；返回 False 表示串口已物理断开。"""
+        with self._ctrl_cond:
+            need_dtr = self._pending_dtr
+            self._pending_dtr = False
+            req_seq = self._flush_req_seq
+            need_flush = req_seq > self._flush_ack_seq
+        if not need_dtr and not need_flush:
+            return True
+        if need_dtr:
+            try:
+                ser.dtr = True
+            except Exception:
+                pass
+        if need_flush:
+            try:
+                ser.reset_input_buffer()
+            except Exception as exc:
+                with self._ctrl_cond:
+                    self._last_error = str(exc)
+                    self._flush_ack_seq = req_seq
+                    self._ctrl_cond.notify_all()
+                return False
+            batch.clear()
+            with self._ctrl_cond:
+                self._raw_buf.clear()
+                self._pending_clear = False
+                self._flush_ack_seq = req_seq
+                self._ctrl_cond.notify_all()
+        return True
+
     def _reader_loop(self) -> None:
         io_broken = False
         batch = bytearray()
@@ -1133,6 +1241,9 @@ class LiveTelemetryEngine:
         while not self._stop_evt.is_set():
             ser = self._ser
             if ser is None:
+                break
+            if not self._service_io_requests(ser, batch):
+                io_broken = True
                 break
             try:
                 waiting = int(getattr(ser, "in_waiting", 0) or 0)
@@ -1142,6 +1253,13 @@ class LiveTelemetryEngine:
                     self._last_error = str(exc)
                 io_broken = True
                 break
+
+            if self._flush_req_seq > self._flush_ack_seq:
+                # 在本拍 read 期间收到 flush_rx()，直接丢弃旧 chunk 并在无并发 read 的安全点清空硬件 RX
+                if not self._service_io_requests(ser, batch):
+                    io_broken = True
+                    break
+                continue
 
             now = time.monotonic()
             if self._reconfig_active:
@@ -1170,12 +1288,16 @@ class LiveTelemetryEngine:
                 if len(self._raw_buf) == before:
                     break
 
+        with self._ctrl_cond:
+            self._ctrl_cond.notify_all()
+
         if io_broken and not self._stop_evt.is_set():
             ser = self._ser
             self._ser = None
             self.device = ""
-            with self._lock:
+            with self._ctrl_cond:
                 err_msg = self._last_error
+                self._ctrl_cond.notify_all()
             if ser is not None:
                 try:
                     ser.close()

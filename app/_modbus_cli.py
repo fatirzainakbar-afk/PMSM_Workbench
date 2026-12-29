@@ -667,6 +667,15 @@ def _cmd_stat(client: Any, show_raw: bool, *, slave_id: int | None = None, emit:
         emit(f"  │  0x{REG_CTRL_MODE:04X} {'CTRL_MODE':<16s} : {format_od_value(REG_CTRL_MODE, cm_val)}")
     else:
         emit(f"  │  CtrlMode 读失败: {resp_cm}")
+
+    if ok_z0 and z0_regs is not None and len(z0_regs) >= 2 and regs_to_u32(z0_regs[0], z0_regs[1]) != 0:
+        ok_fs, fs_regs, _ = tx_read_regs(
+            client, REG_SYS_FAULT_BASE, SYS_FAULT_REG_COUNT, show_raw=show_raw, slave_id=slave_id, emit=emit
+        )
+        if ok_fs and fs_regs is not None:
+            snap = decode_fault_snapshot(fs_regs)
+            if snap is not None and snap.valid:
+                emit(f"  │  0x{REG_SYS_FAULT_BASE:04X} {'FAULT_SNAP':<16s} : {format_fault_snapshot(snap)}")
     emit("  └──────────────────────────────────────────────────────────────┘\n")
 
 

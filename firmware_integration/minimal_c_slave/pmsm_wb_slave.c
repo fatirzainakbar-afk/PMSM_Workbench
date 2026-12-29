@@ -203,7 +203,7 @@ static uint8_t _WriteReg32(PMSM_WB_Slave_t *pSlave, uint16_t addr, uint32_t val)
                 return PMSM_WB_EXC_OK;
 
             case PMSM_WB_REG_TELEM_GROUP:
-                if (!((val <= 6U) || (val >= 16U && val <= 18U)))
+                if (!((val <= 5U) || (val >= 8U && val <= 15U) || (val >= 16U && val <= 19U) || (val >= 32U && val <= 63U)))
                 {
                     return PMSM_WB_EXC_ILLEGAL_VAL;
                 }

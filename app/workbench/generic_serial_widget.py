@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 
 from workbench.live_engine import LiveTelemetryEngine
 from workbench.theme import ThemeTokens, current_theme
+from workbench.ui_utils import FlowLayout, apply_compact_combobox
 
 _COMMON_BAUDS: tuple[int, ...] = (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 2000000)
 
@@ -197,13 +198,12 @@ class GenericSerialWidget(QWidget):
         root.setContentsMargins(8, 6, 8, 6)
         root.setSpacing(6)
 
-        # --- 顶部串口参数与视图模式栏 ---
-        top = QHBoxLayout()
-        top.setSpacing(6)
+        # --- 顶部串口参数与视图模式栏（流式折行）---
+        top = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
 
         top.addWidget(QLabel("串口:"))
         self.cb_port = QComboBox()
-        self.cb_port.setMinimumWidth(240)
+        apply_compact_combobox(self.cb_port, min_chars=16, min_width=185, expanding=False)
         top.addWidget(self.cb_port)
 
         top.addWidget(QLabel("波特率:"))
@@ -211,7 +211,7 @@ class GenericSerialWidget(QWidget):
         for b in _COMMON_BAUDS:
             self.cb_baud.addItem(str(b), b)
         self.cb_baud.setCurrentIndex(4)  # 115200
-        self.cb_baud.setMinimumWidth(92)
+        self.cb_baud.setMinimumWidth(88)
         top.addWidget(self.cb_baud)
 
         top.addWidget(QLabel("格式:"))
@@ -225,7 +225,6 @@ class GenericSerialWidget(QWidget):
         self.btn_conn.clicked.connect(self._on_toggle_conn)
         top.addWidget(self.btn_conn)
 
-        top.addSpacing(10)
         top.addWidget(QLabel("视图:"))
         self.btn_mode_term = QPushButton("终端")
         self.btn_mode_scope = QPushButton("波形")
@@ -239,7 +238,6 @@ class GenericSerialWidget(QWidget):
             btn.clicked.connect(lambda _c=False, m=mode: self._set_view_mode(m))
             top.addWidget(btn)
 
-        top.addStretch(1)
         self.lbl_stats = QLabel("RX: 0 B | TX: 0 B")
         top.addWidget(self.lbl_stats)
         btn_rst_cnt = QPushButton("清计数")
@@ -274,12 +272,12 @@ class GenericSerialWidget(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
 
-        sbar = QHBoxLayout()
-        sbar.setSpacing(6)
+        sbar = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
         sbar.addWidget(QLabel("波形协议:"))
         self.cb_proto = QComboBox()
         self.cb_proto.addItem("VOFA+ JustFloat (float32 LE)", "justfloat")
         self.cb_proto.addItem("通用 ASCII CSV (逗号/空格)", "csv_ascii")
+        apply_compact_combobox(self.cb_proto, min_chars=14, min_width=165, expanding=False)
         self.cb_proto.currentIndexChanged.connect(self._on_scope_proto_changed)
         sbar.addWidget(self.cb_proto)
 
@@ -311,7 +309,6 @@ class GenericSerialWidget(QWidget):
         self.chk_autoy.toggled.connect(self._on_autoy_toggled)
         sbar.addWidget(self.chk_autoy)
 
-        sbar.addStretch(1)
         btn_csv = QPushButton("导出 CSV")
         btn_csv.clicked.connect(self._on_export_csv)
         sbar.addWidget(btn_csv)
@@ -321,6 +318,7 @@ class GenericSerialWidget(QWidget):
 
         ch_scroll = QScrollArea()
         ch_scroll.setWidgetResizable(True)
+        ch_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         ch_scroll.setMaximumWidth(210)
         ch_scroll.setMinimumWidth(155)
         ch_box = QWidget()

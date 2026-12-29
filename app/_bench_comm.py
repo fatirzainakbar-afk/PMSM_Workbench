@@ -138,6 +138,7 @@ class Zone0Sample:
     sensor_cap_mask: int = 0
     od_epoch: int = 0
     nvm_state: int = 0
+    fault_snap: mt.FaultSnapshot | None = None
 
 
 @dataclass
@@ -999,9 +1000,21 @@ class ModbusDriver:
                 if ok_e and e_regs is not None and len(e_regs) == 2:
                     od_epoch = mt.regs_to_u32(e_regs[0], e_regs[1])
 
+            fault_val = u32(0)
+            fault_snap: mt.FaultSnapshot | None = None
+            if fault_val != 0:
+                ok_fs, fs_regs, _, _ = self.read_regs(
+                    mt.REG_SYS_FAULT_BASE,
+                    mt.SYS_FAULT_REG_COUNT,
+                    retries=1,
+                    probe_alive=False,
+                )
+                if ok_fs and fs_regs is not None:
+                    fault_snap = mt.decode_fault_snapshot(fs_regs)
+
             sample = Zone0Sample(
                 ts=time.monotonic(),
-                fault=u32(0),
+                fault=fault_val,
                 state=u32(1),
                 spd_pu=mt.u32_to_s32(u32(2)) / 65536.0,
                 iq_pu=mt.u32_to_s32(u32(3)) / 65536.0,
@@ -1016,8 +1029,20 @@ class ModbusDriver:
                 pos_fbk=mt.u32_to_s32(u32(12)),
                 od_epoch=od_epoch,
                 nvm_state=nvm_state,
+                fault_snap=fault_snap,
             )
             return True, sample, ""
+
+    def read_fault_snapshot(self) -> tuple[bool, mt.FaultSnapshot | None, str]:
+        """单帧读取 SDK 首因故障冻结黑匣子快照 (0xFE30..0xFE3E, count=16)。"""
+        with self._lock:
+            ok, regs, _, msg = self.read_regs(mt.REG_SYS_FAULT_BASE, mt.SYS_FAULT_REG_COUNT)
+            if not ok or regs is None:
+                return False, None, msg
+            snap = mt.decode_fault_snapshot(regs)
+            if snap is None:
+                return False, None, "首因故障快照响应长度不足"
+            return True, snap, ""
 
     def read_sys_identity(self) -> tuple[bool, SysIdentity | None, str]:
         """单帧读取 SDK 统一高地址系统自描述区 (0xFE00..0xFE24，共 38 寄存器 = 19 × U32)。"""

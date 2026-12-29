@@ -20,19 +20,19 @@ import sys
 import threading
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QRect, QSize, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -40,8 +40,11 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -55,10 +58,133 @@ if _TOOLS_DIR not in sys.path:
 import _app_paths as ap  # noqa: E402
 import _telem_capture as tc  # noqa: E402
 from workbench.comm_hub import FailureRecoveryReport, ModbusService  # noqa: E402
-from workbench.experiments import BaseExperiment, ExperimentContext, MetricColumn, ParamSpec, discover_experiments  # noqa: E402
+from workbench.experiments import (  # noqa: E402
+    BaseExperiment,
+    ExperimentContext,
+    MetricColumn,
+    ParamSpec,
+    discover_experiments,
+    last_discovery_warnings,
+)
 from workbench.live_engine import LiveTelemetryEngine  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
-from workbench.ui_utils import LINK_CMD, LINK_DATA, LINK_NONE, format_missing_links  # noqa: E402
+from workbench.ui_utils import (  # noqa: E402
+    LINK_CMD,
+    LINK_DATA,
+    LINK_NONE,
+    FlowContainer,
+    ResponsiveFormGrid,
+    apply_compact_combobox,
+    configure_wrap_table,
+    format_missing_links,
+)
+
+_METRIC_PAIRS_ROLE = int(Qt.ItemDataRole.UserRole) + 17
+
+
+class _MetricGridDelegate(QStyledItemDelegate):
+    """像素级等宽多行指标绘制代理：在任意中英文/希腊符号混排下保证上下行同名指标严格垂直对齐。"""
+
+    def __init__(self, table: QTableWidget) -> None:
+        super().__init__(table)
+        self._table = table
+        self._slot_min_px = 152
+        self._pad_x = 8
+        self._pad_y = 6
+        self._line_gap = 3
+
+    def _effective_col_width(self, col: int) -> int:
+        cw = self._table.columnWidth(col)
+        if cw <= 60:
+            cw = max(360, int(self._table.viewport().width() * 0.72))
+        return cw
+
+    def _calc_cols(self, col_width: int, count: int) -> int:
+        if count <= 0:
+            return 1
+        avail = max(120, col_width - 2 * self._pad_x - 2)
+        return max(2, min(6, count, avail // self._slot_min_px))
+
+    def _fonts(self) -> tuple[QFont, QFont]:
+        f_lbl = QFont(self._table.font())
+        f_lbl.setPixelSize(11)
+        f_val = QFont("Menlo" if sys.platform == "darwin" else "Consolas")
+        f_val.setPixelSize(11)
+        f_val.setBold(True)
+        return f_lbl, f_val
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        pairs = index.data(_METRIC_PAIRS_ROLE)
+        if not isinstance(pairs, list) or not pairs:
+            return super().sizeHint(option, index)
+        col_w = self._effective_col_width(index.column())
+        n_cols = self._calc_cols(col_w, len(pairs))
+        n_rows = (len(pairs) + n_cols - 1) // n_cols
+        f_lbl, f_val = self._fonts()
+        line_h = max(QFontMetrics(f_lbl).height(), QFontMetrics(f_val).height()) + self._line_gap
+        return QSize(col_w, 2 * self._pad_y + n_rows * line_h + 2)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        pairs = index.data(_METRIC_PAIRS_ROLE)
+        if not isinstance(pairs, list) or not pairs:
+            super().paint(painter, option, index)
+            return
+
+        self.initStyleOption(option, index)
+        style = option.widget.style() if option.widget is not None else None
+        opt_bg = QStyleOptionViewItem(option)
+        opt_bg.text = ""
+        if style is not None:
+            style.drawControl(style.ControlElement.CE_ItemViewItem, opt_bg, painter, option.widget)
+
+        t = current_theme()
+        selected = bool(option.state & style.StateFlag.State_Selected) if style is not None else False
+        lbl_col = QColor(t.btn_checked_fg if selected else t.text_muted)
+        val_col = QColor(t.btn_checked_fg if selected else t.text_primary)
+        dash_col = QColor(t.btn_checked_fg if selected else t.text_muted)
+
+        f_lbl, f_val = self._fonts()
+        fm_lbl = QFontMetrics(f_lbl)
+        fm_val = QFontMetrics(f_val)
+        line_h = max(fm_lbl.height(), fm_val.height()) + self._line_gap
+
+        rect = option.rect.adjusted(self._pad_x, self._pad_y, -self._pad_x, -self._pad_y)
+        col_w = self._effective_col_width(index.column())
+        n_cols = self._calc_cols(col_w, len(pairs))
+        cell_w = max(80, rect.width() // n_cols)
+
+        painter.save()
+        for i, (title, val) in enumerate(pairs):
+            r_i = i // n_cols
+            c_i = i % n_cols
+            x0 = rect.left() + c_i * cell_w
+            y0 = rect.top() + r_i * line_h
+            slot_w = (rect.right() - x0 + 1) if (c_i + 1 == n_cols) else (cell_w - 8)
+
+            lbl_txt = f"{title}: "
+            val_txt = str(val)
+            raw_lbl_w = fm_lbl.horizontalAdvance(lbl_txt) + 4
+            raw_val_w = fm_val.horizontalAdvance(val_txt) + 4
+            if raw_lbl_w + raw_val_w <= slot_w:
+                lbl_w = raw_lbl_w
+            else:
+                val_reserve = min(raw_val_w, max(44, int(slot_w * 0.45)))
+                lbl_w = max(28, slot_w - val_reserve)
+
+            painter.setFont(f_lbl)
+            painter.setPen(lbl_col)
+            lbl_rect = QRect(x0, y0, lbl_w, line_h)
+            elided_lbl = lbl_txt if raw_lbl_w <= lbl_w else fm_lbl.elidedText(lbl_txt, Qt.TextElideMode.ElideRight, lbl_w)
+            painter.drawText(lbl_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_lbl)
+
+            painter.setFont(f_val)
+            painter.setPen(dash_col if val_txt == "—" else val_col)
+            val_x = x0 + lbl_w
+            val_w = max(24, slot_w - lbl_w)
+            val_rect = QRect(val_x, y0, val_w, line_h)
+            elided_val = val_txt if raw_val_w <= val_w else fm_val.elidedText(val_txt, Qt.TextElideMode.ElideRight, val_w)
+            painter.drawText(val_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_val)
+        painter.restore()
 
 
 class _PluginRunWorker(QThread):
@@ -75,12 +201,14 @@ class _PluginRunWorker(QThread):
         params: dict[str, Any],
         modbus: ModbusService,
         telem: LiveTelemetryEngine,
+        board_meta: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self._exp = exp
         self._params = params
         self._modbus = modbus
         self._telem = telem
+        self._board_meta = dict(board_meta or {})
         self._abort_evt = threading.Event()
 
     def request_abort(self) -> None:
@@ -88,10 +216,19 @@ class _PluginRunWorker(QThread):
 
     def run(self) -> None:
         tag_raw = str(self._params.get("tag", self._exp.default_tag) or self._exp.default_tag)
-        safe_tag = re.sub(r"[^0-9A-Za-z._-]+", "_", tag_raw.strip()) or self._exp.default_tag
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_dir = ap.measurements_dir() / f"{stamp}_wb_{safe_tag}"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        exp_code = self._exp.canonical_exp_code()
+        board_tag = str(self._board_meta.get("board_tag") or "").strip() or "GENERIC"
+        exp_dir, out_dir, created_exp = ap.resolve_experiment_archive_dir(
+            board_tag=board_tag,
+            exp_code=exp_code,
+            exp_id=self._exp.exp_id,
+            batch_tag=tag_raw,
+            create=True,
+        )
+        mode_note = "新建工况目录" if created_exp else "复用已有工况目录"
+        self.sig_log.emit(
+            f"📁 归档目录 [{board_tag} / {exp_code}]: {out_dir.relative_to(ap.measurements_dir())} ({mode_note})"
+        )
 
         foc_hz = float(getattr(self._telem, "fs_foc_hz", 0.0) or 0.0)
         if foc_hz <= 0.0:
@@ -146,8 +283,15 @@ class _PluginRunWorker(QThread):
         meta = {
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "source": "pmsm_workbench_studio",
+            "board_tag": board_tag,
+            "board_name": str(self._board_meta.get("board_name") or ""),
+            "board_uid32": str(self._board_meta.get("uid32") or ""),
+            "board_fw_ver": str(self._board_meta.get("fw_ver") or ""),
+            "sensor_type": self._board_meta.get("sensor_type"),
+            "exp_code": exp_code,
             "experiment_id": self._exp.exp_id,
             "experiment_name": self._exp.name,
+            "experiment_dir": exp_dir.name,
             "params": self._params,
             "modbus_port": self._modbus.device,
             "usb_port": self._telem.device,
@@ -172,14 +316,8 @@ class ExperimentStudioWidget(QWidget):
     _sig_probe_done = Signal(int, str, bool, object, object)     # req_id, exp_id, silent, cur_params, snap
     _sig_prestart_done = Signal(int, str, object, object)        # req_id, exp_id, params, snap
 
-    _BASE_COLS: tuple[tuple[str, str], ...] = (
-        ("label", "运行标签"),
-        ("status", "状态"),
-        ("frames", "帧数"),
-        ("effective_hz", "实测 Hz"),
-        ("seq_drops", "seq丢帧"),
-        ("bad_crc", "CRC错"),
-    )
+    _RES_COL_HEADERS: tuple[str, ...] = ("轮次", "运行标签与采数", "关键指标")
+    _RES_COL_SPECS: tuple[tuple[int, int], ...] = ((64, 5), (195, 20), (420, 75))
 
     def __init__(self, modbus: ModbusService, telem: LiveTelemetryEngine, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -190,9 +328,11 @@ class ExperimentStudioWidget(QWidget):
         self._param_getters: dict[str, Any] = {}
         self._param_setters: dict[str, Any] = {}
         self._active_metric_cols: list[MetricColumn] = []
+        self._metric_slots_per_line: int = 4
         self._runs: list[dict[str, Any]] = []
         self._last_out_dir = ""
         self._worker: _PluginRunWorker | None = None
+        self._running = False
         self._link_mask = LINK_NONE
         self._caps: Any = None
         self._profile: Any = None
@@ -245,8 +385,8 @@ class ExperimentStudioWidget(QWidget):
 
         # --- 左侧：工况插件目录 ---
         left = QWidget()
-        left.setMinimumWidth(230)
-        left.setMaximumWidth(290)
+        left.setMinimumWidth(205)
+        left.setMaximumWidth(285)
         llay = QVBoxLayout(left)
         llay.setContentsMargins(0, 0, 4, 0)
         llay.setSpacing(6)
@@ -277,6 +417,10 @@ class ExperimentStudioWidget(QWidget):
         llay.addWidget(self.lbl_custom_dir)
 
         self.list_exps = QListWidget()
+        self.list_exps.setWordWrap(True)
+        self.list_exps.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_exps.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.list_exps.setResizeMode(QListView.ResizeMode.Adjust)
         self.list_exps.currentRowChanged.connect(self._on_select_experiment)
         llay.addWidget(self.list_exps, 1)
 
@@ -300,6 +444,7 @@ class ExperimentStudioWidget(QWidget):
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         self.lbl_exp_title = QLabel("请选择左侧工况")
+        self.lbl_exp_title.setWordWrap(True)
         self.lbl_exp_summary = QLabel("")
         self.lbl_exp_summary.setWordWrap(True)
         title_col.addWidget(self.lbl_exp_title)
@@ -316,6 +461,7 @@ class ExperimentStudioWidget(QWidget):
         self.btn_stop = QPushButton("⏹ 中止")
         self.btn_stop.setMinimumHeight(32)
         self.btn_stop.setEnabled(False)
+        self.btn_stop.setVisible(False)
         self.btn_stop.clicked.connect(self.abort_running)
         hlay.addWidget(self.btn_recommend)
         hlay.addWidget(self.btn_start)
@@ -329,14 +475,15 @@ class ExperimentStudioWidget(QWidget):
         # 主垂直分割：动态参数表单 / 统一指标表+日志
         vsplit = QSplitter(Qt.Orientation.Vertical)
 
-        # 动态参数滚动容器
+        # 动态参数滚动容器（严格仅纵向滚动，自适应列数）
         self._form_scroll = QScrollArea()
         self._form_scroll.setWidgetResizable(True)
+        self._form_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._form_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._form_host = QWidget()
         self._form_layout = QVBoxLayout(self._form_host)
-        self._form_layout.setContentsMargins(0, 0, 0, 0)
-        self._form_layout.setSpacing(6)
+        self._form_layout.setContentsMargins(2, 4, 4, 4)
+        self._form_layout.setSpacing(8)
         self._form_scroll.setWidget(self._form_host)
         vsplit.addWidget(self._form_scroll)
 
@@ -352,9 +499,12 @@ class ExperimentStudioWidget(QWidget):
         self.lbl_run_status = QLabel("待命")
         self.btn_inspect = QPushButton("波形复盘")
         self.btn_inspect.setToolTip("在实时监控示波器中复盘选中行的录波文件")
+        self.btn_inspect.setEnabled(False)
+        self.btn_inspect.setVisible(False)
         self.btn_inspect.clicked.connect(self._on_open_selected_npz)
         self.btn_open_dir = QPushButton("打开目录")
         self.btn_open_dir.setEnabled(False)
+        self.btn_open_dir.setVisible(False)
         self.btn_open_dir.clicked.connect(self._on_open_out_dir)
         pbar.addWidget(self.pb_run, 1)
         pbar.addWidget(self.lbl_run_status)
@@ -363,27 +513,32 @@ class ExperimentStudioWidget(QWidget):
         res_lay.addLayout(pbar)
 
         rsplit = QSplitter(Qt.Orientation.Vertical)
-        self.tbl_res = QTableWidget(0, len(self._BASE_COLS))
+        self.tbl_res = QTableWidget(0, len(self._RES_COL_HEADERS))
+        self.tbl_res.setHorizontalHeaderLabels(list(self._RES_COL_HEADERS))
         self.tbl_res.setAlternatingRowColors(True)
         self.tbl_res.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.tbl_res.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.tbl_res.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tbl_res.verticalHeader().setVisible(False)
         self.tbl_res.cellDoubleClicked.connect(lambda _r, _c: self._on_open_selected_npz())
+        self._metric_delegate = _MetricGridDelegate(self.tbl_res)
+        self.tbl_res.setItemDelegateForColumn(2, self._metric_delegate)
+        self._res_tbl_adapter = configure_wrap_table(self.tbl_res, self._RES_COL_SPECS, min_row_h=44)
+        self.tbl_res.viewport().installEventFilter(self)
         rsplit.addWidget(self.tbl_res)
 
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setMaximumBlockCount(1500)
         rsplit.addWidget(self.txt_log)
-        rsplit.setSizes([210, 120])
+        rsplit.setSizes([235, 115])
         res_lay.addWidget(rsplit, 1)
 
         vsplit.addWidget(res_box)
-        vsplit.setSizes([300, 340])
+        vsplit.setSizes([290, 360])
         rlay.addWidget(vsplit, 1)
 
         splitter.addWidget(right)
-        splitter.setSizes([250, 1020])
+        splitter.setSizes([225, 1045])
         root.addWidget(splitter, 1)
 
     def _refresh_custom_dir_badge(self) -> None:
@@ -440,7 +595,7 @@ class ExperimentStudioWidget(QWidget):
         self._current_exp = None
         sel_idx = 0
         for i, exp in enumerate(self._experiments):
-            item = QListWidgetItem(f"[{exp.category}]\n{exp.name}")
+            item = QListWidgetItem(f"[{exp.category} · {exp.canonical_exp_code()}]\n{exp.name}")
             item.setData(Qt.ItemDataRole.UserRole, exp.exp_id)
             self.list_exps.addItem(item)
             if exp.exp_id == prev_id:
@@ -449,6 +604,9 @@ class ExperimentStudioWidget(QWidget):
         if self._experiments:
             self.list_exps.setCurrentRow(sel_idx)
         self.sig_plugins_changed.emit(len(self._experiments))
+        disc_warns = last_discovery_warnings()
+        if disc_warns and not initial:
+            QMessageBox.warning(self, "工况插件编号冲突/加载提示", "\n".join(disc_warns))
         if not initial:
             self.sig_status.emit(f"✓ 已重新扫描工况插件：发现 {len(self._experiments)} 个")
 
@@ -457,7 +615,7 @@ class ExperimentStudioWidget(QWidget):
             return
         exp = self._experiments[row]
         self._current_exp = exp
-        self.lbl_exp_title.setText(f"{exp.name}   [{exp.exp_id}]")
+        self.lbl_exp_title.setText(f"{exp.name}   [{exp.canonical_exp_code()} · {exp.exp_id}]")
         self.lbl_exp_summary.setText(exp.summary)
         self._rebuild_param_form(exp)
         self._rebuild_result_columns(exp)
@@ -478,6 +636,8 @@ class ExperimentStudioWidget(QWidget):
             item = self._form_layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
         groups: OrderedDict[str, list[ParamSpec]] = OrderedDict()
@@ -486,54 +646,45 @@ class ExperimentStudioWidget(QWidget):
 
         for grp_name, specs in groups.items():
             box = QGroupBox(grp_name)
-            grid = QGridLayout(box)
-            grid.setContentsMargins(8, 8, 8, 8)
-            grid.setSpacing(6)
+            box_lay = QVBoxLayout(box)
+            box_lay.setContentsMargins(8, 10, 8, 8)
+            box_lay.setSpacing(4)
+            rgrid = ResponsiveFormGrid(col_breakpoints=(620, 1180), h_spacing=10, v_spacing=6)
 
-            r = 0
-            c = 0
             for sp in specs:
                 if sp.kind == "multi_choice":
-                    if c != 0:
-                        r += 1
-                        c = 0
-                    grid.addWidget(QLabel(sp.label + ":"), r, 0)
-                    row_w = QWidget()
-                    rl = QHBoxLayout(row_w)
-                    rl.setContentsMargins(0, 0, 0, 0)
-                    rl.setSpacing(10)
+                    lbl = QLabel(sp.label + ":")
+                    lbl.setWordWrap(True)
+                    flow_host = FlowContainer(margin=0, h_spacing=12, v_spacing=4)
                     chks: list[tuple[Any, QCheckBox]] = []
                     defaults = set(sp.default) if isinstance(sp.default, (list, tuple, set)) else set()
-                    for val, lbl in sp.choices:
-                        chk = QCheckBox(lbl)
+                    for val, lbl_txt in sp.choices:
+                        chk = QCheckBox(lbl_txt)
                         chk.setChecked(val in defaults)
                         if sp.tooltip:
                             chk.setToolTip(sp.tooltip)
                         chks.append((val, chk))
-                        rl.addWidget(chk)
-                    rl.addStretch(1)
-                    grid.addWidget(row_w, r, 1, 1, 5)
+                        flow_host.flow.addWidget(chk)
+                    rgrid.add_full_block(lbl, flow_host)
                     self._param_getters[sp.key] = lambda items=chks: [v for v, ck in items if ck.isChecked()]
                     self._param_setters[sp.key] = lambda vals, items=chks: [ck.setChecked(v in vals) for v, ck in items]
-                    r += 1
-                    c = 0
                     continue
 
                 widget, getter, setter = self._create_param_widget(sp)
                 if sp.tooltip:
                     widget.setToolTip(sp.tooltip)
                 if sp.kind == "bool":
-                    grid.addWidget(widget, r, c * 2, 1, 2)
+                    rgrid.add_bool(widget)
                 else:
-                    grid.addWidget(QLabel(sp.label + ":"), r, c * 2)
-                    grid.addWidget(widget, r, c * 2 + 1)
+                    lbl = QLabel(sp.label + ":")
+                    lbl.setWordWrap(True)
+                    long_choice = sp.kind == "choice" and any(len(str(t_lbl)) >= 28 for _, t_lbl in sp.choices)
+                    rgrid.add_field(lbl, widget, full_row=long_choice)
                 self._param_getters[sp.key] = getter
                 self._param_setters[sp.key] = setter
-                c += 1
-                if c >= 3:
-                    c = 0
-                    r += 1
 
+            rgrid.finalize()
+            box_lay.addWidget(rgrid)
             self._form_layout.addWidget(box)
 
         self._form_layout.addStretch(1)
@@ -565,6 +716,7 @@ class ExperimentStudioWidget(QWidget):
                 if val == sp.default:
                     sel = i
             w.setCurrentIndex(sel)
+            apply_compact_combobox(w, min_chars=12, expanding=True)
 
             def _set_choice(v: Any, box: QComboBox = w) -> None:
                 idx = box.findData(v)
@@ -594,11 +746,35 @@ class ExperimentStudioWidget(QWidget):
 
     def _rebuild_result_columns(self, exp: BaseExperiment) -> None:
         self._active_metric_cols = list(exp.metric_columns())
-        headers = [title for _, title in self._BASE_COLS] + [mc.title for mc in self._active_metric_cols]
-        self.tbl_res.setColumnCount(len(headers))
-        self.tbl_res.setHorizontalHeaderLabels(headers)
+        self.tbl_res.setColumnCount(len(self._RES_COL_HEADERS))
+        self.tbl_res.setHorizontalHeaderLabels(list(self._RES_COL_HEADERS))
         self.tbl_res.setRowCount(0)
         self._runs.clear()
+        self._res_tbl_adapter.set_specs(self._RES_COL_SPECS)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        try:
+            if watched is self.tbl_res.viewport() and event.type() == QEvent.Type.Resize:
+                new_slots = self._calc_metric_slots()
+                if new_slots != self._metric_slots_per_line:
+                    self._metric_slots_per_line = new_slots
+                    if self._runs:
+                        self._refresh_metric_cells()
+        except RuntimeError:
+            return False
+        return super().eventFilter(watched, event)
+
+    def _calc_metric_slots(self) -> int:
+        vp_w = self.tbl_res.viewport().width()
+        col2_w = self.tbl_res.columnWidth(2) if self.tbl_res.columnWidth(2) > 100 else int(vp_w * 0.72)
+        return self._metric_delegate._calc_cols(col2_w, max(1, len(self._active_metric_cols)))
+
+    def _build_metric_pairs(self, metrics: dict[str, Any]) -> list[tuple[str, str]]:
+        return [(mc.title, str(metrics.get(mc.key, "—"))) for mc in self._active_metric_cols]
+
+    def _refresh_metric_cells(self) -> None:
+        self._res_tbl_adapter.schedule_reflow()
+        self.tbl_res.viewport().update()
 
     def collect_params(self) -> tuple[bool, dict[str, Any], str]:
         out: dict[str, Any] = {}
@@ -709,14 +885,21 @@ class ExperimentStudioWidget(QWidget):
                 if (self._caps is not None and bool(getattr(self._caps.links, "cmd_connected", False)))
                 else (True, "")
             )
-            base_txt = f"[{exp_i.category}]\n{exp_i.name}"
+            base_txt = f"[{exp_i.category} · {exp_i.canonical_exp_code()}]\n{exp_i.name}"
             it.setText(base_txt if ok_i else f"{base_txt}  [当前固件不支持]")
             it.setToolTip("" if ok_i else f"当前连接固件不支持：{reason_i}")
 
-        running = self.is_running() or self._prestart_pending
+        running_active = self.is_running()
+        running = running_active or self._prestart_pending
         has_cmd = bool(self._link_mask & LINK_CMD)
         has_both = (self._link_mask & (LINK_CMD | LINK_DATA)) == (LINK_CMD | LINK_DATA)
         sup_ok, sup_reason = self._check_current_exp_support()
+
+        # 启动 / 中止严格单槽位互斥：空闲只显「启动工况」，运行中只显「中止」
+        self.btn_start.setVisible(not running_active)
+        self.btn_stop.setVisible(running_active)
+        self.btn_stop.setEnabled(running_active)
+        self._sync_result_buttons()
 
         if has_cmd and (not sup_ok):
             self.btn_recommend.setEnabled(False)
@@ -745,6 +928,15 @@ class ExperimentStudioWidget(QWidget):
             "按当前配置启动自动化科研工况采集" if has_both else format_missing_links(self._link_mask, LINK_CMD | LINK_DATA)
         )
 
+    def _sync_result_buttons(self) -> None:
+        """无录波产出/输出目录时自动隐藏复盘与打开目录按钮。"""
+        has_npz = any(bool(r.get("npz_path")) for r in self._runs)
+        has_dir = bool(self._last_out_dir)
+        self.btn_inspect.setVisible(has_npz)
+        self.btn_inspect.setEnabled(has_npz)
+        self.btn_open_dir.setVisible(has_dir)
+        self.btn_open_dir.setEnabled(has_dir)
+
     def set_link_state(self, link_mask: int) -> None:
         """由全局 LinkGate 驱动：按 CMD / DATA 建链状态与固件能力门控推荐与启动按钮。"""
         self._link_mask = int(link_mask)
@@ -768,7 +960,7 @@ class ExperimentStudioWidget(QWidget):
             self.lbl_sys_hint.setText(f"实时板卡参数：{reason}")
 
     def is_running(self) -> bool:
-        return self._worker is not None and self._worker.isRunning()
+        return self._running
 
     def abort_running(self) -> None:
         if self._worker is not None and self._worker.isRunning():
@@ -871,15 +1063,29 @@ class ExperimentStudioWidget(QWidget):
                     return
 
         self._runs.clear()
+        self._last_out_dir = ""
         self.tbl_res.setRowCount(0)
         self.pb_run.setValue(0)
-        self.btn_recommend.setEnabled(False)
-        self.btn_start.setEnabled(False)
-        self.btn_stop.setEnabled(True)
+        self._running = True
         self.list_exps.setEnabled(False)
         self.btn_reload.setEnabled(False)
+        self._refresh_support_gate()
 
-        self._worker = _PluginRunWorker(exp, params, self._modbus, self._telem)
+        ident = getattr(self._caps, "identity", None) if self._caps is not None else None
+        prof = self._profile
+        board_tag = (
+            (ident.board_tag_str if ident is not None and getattr(ident, "board_tag_str", "") else "")
+            or (str(getattr(prof, "board_tag", "") or "").strip() if prof is not None else "")
+            or "GENERIC"
+        )
+        board_meta = {
+            "board_tag": board_tag,
+            "board_name": str(getattr(prof, "board_name", "") or "") if prof is not None else "",
+            "uid32": f"0x{int(ident.uid32) & 0xFFFFFFFF:08X}" if ident is not None else "",
+            "fw_ver": str(getattr(ident, "fw_ver_str", "") or "") if ident is not None else "",
+            "sensor_type": int(ident.sensor_type) if ident is not None else None,
+        }
+        self._worker = _PluginRunWorker(exp, params, self._modbus, self._telem, board_meta=board_meta)
         self._worker.sig_log.connect(self.txt_log.appendPlainText)
         self._worker.sig_progress.connect(self._on_progress)
         self._worker.sig_run_done.connect(self._on_run_done)
@@ -895,24 +1101,51 @@ class ExperimentStudioWidget(QWidget):
         self._runs.append(row)
         r = self.tbl_res.rowCount()
         self.tbl_res.insertRow(r)
+        self._metric_slots_per_line = self._calc_metric_slots()
+
+        t = current_theme()
+        status = str(row.get("status", ""))
+        label = str(row.get("label", ""))
+        frames = int(row.get("frames", 0) or 0)
+        eff_hz = float(row.get("effective_hz", 0.0) or 0.0)
+        drops = int(row.get("seq_drops", 0) or 0)
+        bad_crc = int(row.get("bad_crc", 0) or 0)
         metrics = row.get("metrics", {}) or {}
-        vals = [
-            str(row.get("label", "")),
-            str(row.get("status", "")),
-            str(row.get("frames", 0)),
-            f"{row.get('effective_hz', 0):.0f}",
-            str(row.get("seq_drops", 0)),
-            str(row.get("bad_crc", 0)),
-        ]
+        err_txt = str(row.get("error", "") or "")
+
+        it_idx = QTableWidgetItem(f"#{r + 1}\n{status}")
+        it_idx.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        if status.upper() in ("OK", "PASS"):
+            it_idx.setForeground(QColor(t.ok_fg))
+        elif status.upper() in ("ABORT", "FAIL", "ERROR"):
+            it_idx.setForeground(QColor(t.err_fg))
+        else:
+            it_idx.setForeground(QColor(t.warn_fg))
+
+        meta_line = f"{frames:,} 帧 @ {eff_hz:.0f} Hz · 丢{drops} · CRC{bad_crc}"
+        if err_txt:
+            meta_line += f"\n⚠ {err_txt}"
+        it_lbl = QTableWidgetItem(f"{label}\n{meta_line}")
+
+        metric_pairs = self._build_metric_pairs(metrics)
+        it_met = QTableWidgetItem("")
+        it_met.setData(_METRIC_PAIRS_ROLE, metric_pairs)
+
+        tip_lines = [f"#{r + 1} [{status}] {label}", meta_line]
         for mc in self._active_metric_cols:
-            vals.append(str(metrics.get(mc.key, "—")))
-        for c, txt in enumerate(vals):
-            self.tbl_res.setItem(r, c, QTableWidgetItem(txt))
+            tip_lines.append(f"  {mc.title}: {metrics.get(mc.key, '—')}")
+        tip = "\n".join(tip_lines)
+        for col_i, item in enumerate((it_idx, it_lbl, it_met)):
+            item.setToolTip(tip)
+            self.tbl_res.setItem(r, col_i, item)
+
+        self._res_tbl_adapter.schedule_reflow()
+        self.tbl_res.scrollToBottom()
+        self._sync_result_buttons()
 
     def _on_finished(self, out_dir: str, _runs: list[Any], fatal_err: str, recovery: Any = None) -> None:
+        self._running = False
         self._last_out_dir = out_dir
-        self.btn_open_dir.setEnabled(bool(out_dir))
-        self.btn_stop.setEnabled(False)
         self.list_exps.setEnabled(True)
         self.btn_reload.setEnabled(True)
         self.set_link_state(self._link_mask)

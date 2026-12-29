@@ -401,9 +401,9 @@ def fit_rs_dc_steps(
     id_fbk = cols.get("id_fbk_PU")
     if ud is None or id_fbk is None or len(ud) < 20:
         empty = np.empty(0, dtype=np.float64)
-        fail_rs = IdentifiedParam("rs", "阶段1 · 静止电阻", "定子单相电阻", "Rs", 0.0, "PU", None, "Ω", 0.0, "FAIL", "未采集到有效组 18 遥测帧")
+        fail_rs = IdentifiedParam("rs", "阶段1 · 静止电阻", "定子单相电阻", "Rs", 0.0, "PU", None, "Ω", 0.0, "FAIL", "未采集到有效内环二进制遥测帧")
         fail_vd = IdentifiedParam("v_dead", "阶段1 · 静止电阻", "逆变器等效死区压降", "Vdead", 0.0, "PU", None, "V", 0.0, "FAIL", "无有效数据")
-        return Stage1RsResult(False, "阶段 1 失败：未收到组 18 (BIN_FOC_INNER) 遥测数据", fail_rs, fail_vd, empty, empty, empty, empty, ("遥测数据为空",))
+        return Stage1RsResult(False, "阶段 1 失败：未收到内环二进制 (BIN_INNER) 遥测数据", fail_rs, fail_vd, empty, empty, empty, empty, ("遥测数据为空",))
 
     n = min(len(ud), len(id_fbk), len(phases))
     ph_arr = np.asarray(phases[:n])
@@ -989,11 +989,13 @@ def _extract_speed_nodes(
     main_state: np.ndarray | None,
     hall_raw: np.ndarray | None = None,
     scale: BaseScale | None = None,
+    elec_angle_deg: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     """跨传感器通用无偏速度节点提取 (t_nodes, w_nodes, idx_nodes, mode_tag)，统一按整电周期 (360°e) 剥离空间几何纹波。
 
-    - 离散开关霍尔 (`hall_6edge` / `hall_edge`)：自动核验 `hall_raw` 存在 >=3 个合法扇区码 (1..6) 且 `new_edge` 为稀疏换相脉冲，
-      以连续 6 扇区调和平均 `6 / sum(1 / w_j)` 精确重构跨 360° 电周期转速（自动排除 ABZ `ZLatched` 等常驻锁存位误触发）；
+    - 离散开关霍尔 (`hall_6edge` / `hall_edge`)：支持 `hall_v1`（`hall_raw` 存在 >=3 个合法扇区码 1..6）与 `obs_v2`
+      （无 `hall_raw` 时依据稀疏 `new_edge` 与相邻边沿 ~60° 电角步距识别离散六扇区），以连续 6 扇区调和平均
+      `6 / sum(1 / w_j)` 精确重构跨 360° 电周期转速；
     - 连续传感器 (`elec_cycle_cont`，含 ABZ / ABS 磁编 / 无感)：按当地实时电周期 `Te(t) = 2π / ωe(t)`（限幅 8..40 ms）
       做零相位对称积分平均，同时消零外环定周期测速阶梯噪声与磁编/极距 `1fe, 2fe, ...` 空间偏心谐波。
     """
@@ -1005,20 +1007,29 @@ def _extract_speed_nodes(
 
     n_run = max(1, int(np.sum(run_mask)))
     is_discrete_hall = False
+    has_hall_codes = False
     edge_idx = np.empty(0, dtype=np.int64)
-    if new_edge is not None and len(new_edge) == n and hall_raw is not None and len(hall_raw) == n:
-        valid_codes = np.unique(hall_raw[run_mask & (hall_raw >= 1) & (hall_raw <= 6)])
-        if len(valid_codes) >= 3:
-            ne_bin = (new_edge > 0) & run_mask
-            # 仅提取脉冲上升沿（兼容单拍脉冲与分频采样），并校验边沿占空比 < 30% 以排除常驻锁存标志
-            ne_rising = ne_bin.copy()
-            ne_rising[1:] = ne_bin[1:] & (~ne_bin[:-1])
-            cand_edges = np.where(ne_rising)[0]
-            if 10 <= len(cand_edges) and int(np.sum(ne_bin)) < int(0.30 * n_run):
-                is_discrete_hall = True
-                edge_idx = cand_edges
+    if new_edge is not None and len(new_edge) == n:
+        ne_bin = (new_edge > 0) & run_mask
+        ne_rising = ne_bin.copy()
+        ne_rising[1:] = ne_bin[1:] & (~ne_bin[:-1])
+        cand_edges = np.where(ne_rising)[0]
+        sparse_edges = (10 <= len(cand_edges)) and (int(np.sum(ne_bin)) < int(0.30 * n_run))
+        if sparse_edges:
+            if hall_raw is not None and len(hall_raw) == n:
+                valid_codes = np.unique(hall_raw[run_mask & (hall_raw >= 1) & (hall_raw <= 6)])
+                if len(valid_codes) >= 3:
+                    is_discrete_hall = True
+                    has_hall_codes = True
+                    edge_idx = cand_edges
+            elif elec_angle_deg is not None and len(elec_angle_deg) == n:
+                # obs_v2 标准帧无 hall_raw 时：用稀疏换相沿相邻电角增量中位数是否落在 60° 扇区宽区间识别开关霍尔
+                de = np.abs(((np.diff(elec_angle_deg[cand_edges]) + 180.0) % 360.0) - 180.0)
+                if len(de) >= 8 and (42.0 <= float(np.median(de)) <= 78.0):
+                    is_discrete_hall = True
+                    edge_idx = cand_edges
 
-    if is_discrete_hall and hall_raw is not None:
+    if is_discrete_hall:
         # 优先采用跨 6 个连续霍尔换相沿（严格 360° 完整电周期）的调和平均消除六扇区几何宽度误差
         if len(edge_idx) >= 20:
             t6_list: list[float] = []
@@ -1030,10 +1041,15 @@ def _extract_speed_nodes(
                 dt_rev = float(t_s[k_end] - t_s[k_start])
                 if dt_rev <= 6e-4 or dt_rev > 0.45:
                     continue
-                r0 = int(hall_raw[k_start])
-                r1 = int(hall_raw[k_end])
-                if (1 <= r0 <= 6) and (1 <= r1 <= 6) and (r0 != r1):
-                    continue
+                if has_hall_codes and hall_raw is not None:
+                    r0 = int(hall_raw[k_start])
+                    r1 = int(hall_raw[k_end])
+                    if (1 <= r0 <= 6) and (1 <= r1 <= 6) and (r0 != r1):
+                        continue
+                elif elec_angle_deg is not None:
+                    d360 = abs(((float(elec_angle_deg[k_end]) - float(elec_angle_deg[k_start]) + 180.0) % 360.0) - 180.0)
+                    if d360 > 30.0:
+                        continue
                 sec_indices = edge_idx[m - 5 : m + 1]
                 sec_w = spd_meas[sec_indices].astype(np.float64)
                 sec_dt = np.diff(t_s[edge_idx[m - 6 : m + 1]])
@@ -1282,6 +1298,7 @@ def fit_flux_and_mechanics(
     # -------------------------------------------------------------------------
     # Step 3b: 6 霍尔沿整电周期去纹波 + 输出误差 (Output-Error) 全轨迹无偏寻优辨识 Tm(J), B_pu, Tc_pu
     # -------------------------------------------------------------------------
+    elec_angle = cols.get("elec_angle_deg")
     te_pu = flux_pu * iq_s + (max(0.0, ld_pu) - max(0.0, lq_pu)) * id_s * iq_s
     t_nodes, w_nodes, _, node_mode = _extract_speed_nodes(
         t_s,
@@ -1291,6 +1308,7 @@ def fit_flux_and_mechanics(
         main_state[:n] if (main_state is not None and len(main_state) >= n) else None,
         hall_raw[:n] if (hall_raw is not None and len(hall_raw) >= n) else None,
         scale=scale,
+        elec_angle_deg=elec_angle[:n].astype(np.float64) if (elec_angle is not None and len(elec_angle) >= n) else None,
     )
 
     if len(t_nodes) < 8 or float(np.ptp(w_nodes)) < 0.08:
@@ -1692,7 +1710,7 @@ def evaluate_closed_loop_current(
     pre_phase: str = "cl_pre_d",
     step_phase: str = "cl_step_d",
 ) -> ClosedLoopCurVerifyResult:
-    """基于组 18 (id_ref, id_fbk, ud_ref) 测量力矩闭环电流带宽、动态指标并反解固件 PI 零点时间常数。"""
+    """基于内环二进制遥测 (id_ref, id_fbk, ud_ref) 测量力矩闭环电流带宽、动态指标并反解固件 PI 零点时间常数。"""
     t_all = cols.get("t_foc_s")
     r_all = cols.get("id_ref_PU")
     y_all = cols.get("id_fbk_PU")
@@ -1704,7 +1722,7 @@ def evaluate_closed_loop_current(
         return ClosedLoopCurVerifyResult(False, f"电流环测试失败：{msg}", fi, 0.0, 0.0, 0.0, 0.0, 0.0, None, None, empty, empty, empty, empty, empty, (msg,))
 
     if t_all is None or r_all is None or y_all is None or len(t_all) < 20:
-        return _fail("缺少组 18 (BIN_FOC_INNER) 闭环电流遥测样本")
+        return _fail("缺少内环二进制 (BIN_INNER) 闭环电流遥测样本")
 
     n = min(len(t_all), len(r_all), len(y_all), len(phases))
     ph_arr = np.asarray(phases[:n])

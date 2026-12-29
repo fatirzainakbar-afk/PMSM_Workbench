@@ -27,6 +27,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 import _modbus_core as _mc  # noqa: E402
+import _telem_proto as _tp  # noqa: E402
 
 # ============================================================
 # SDK 固定核心保留区间与契约常量（任何外部 JSON 均不得越界占用）
@@ -174,6 +175,13 @@ class EvaluatedOdObject:
 
 
 @dataclass(frozen=True)
+class OdTelemCustomDef:
+    """外部描述文件声明的板级自定义遥测组定义（含可选 sensor/spd_reg 条件谓词）。"""
+    schema: _tp.TelemSchema
+    when: dict[str, list[str]] | None = None
+
+
+@dataclass(frozen=True)
 class OdProfile:
     schema_version: int
     board_tag: str
@@ -185,6 +193,28 @@ class OdProfile:
     objects: tuple[OdObjectDef, ...]
     schema_hash: int
     source_path: Path | None = None
+    has_telem_spec: bool = False
+    telem_standard_ids: tuple[int, ...] = (1, 2, 3, 4, 5, 16, 17)
+    telem_roles: dict[str, int] = field(default_factory=lambda: {"default_scope": 16, "ctrl": 16, "inner": 17})
+    telem_custom_defs: tuple[OdTelemCustomDef, ...] = ()
+
+    @property
+    def telem_custom_schemas(self) -> dict[int, _tp.TelemSchema]:
+        return {d.schema.group_id: d.schema for d in self.telem_custom_defs}
+
+    def evaluate_telem_custom(
+        self,
+        *,
+        sensor_type: int | None = None,
+        spd_reg_type: int | None = None,
+        pos_reg_type: int | None = None,
+    ) -> tuple[_tp.TelemSchema, ...]:
+        """根据板卡 0xFE00 身份过滤当前生效的板级自定义遥测组。"""
+        out: list[_tp.TelemSchema] = []
+        for d in self.telem_custom_defs:
+            if _match_pred(d.when, sensor_type=sensor_type, spd_reg_type=spd_reg_type, pos_reg_type=pos_reg_type):
+                out.append(d.schema)
+        return tuple(out)
 
     def zone_name(self, zone_id: int) -> str:
         for z in self.zones:
@@ -322,6 +352,129 @@ def _match_pred(
         if r_name not in pred["pos_reg"]:
             return False
     return True
+
+
+def _parse_telem_groups(
+    raw: Any,
+) -> tuple[bool, tuple[int, ...], dict[str, int], tuple[OdTelemCustomDef, ...]]:
+    """解析并严格校验可选的顶层 telem_groups 声明节（不参与 0xFE22 字典对象哈希）。"""
+    default_std = (1, 2, 3, 4, 5, 16, 17)
+    default_roles = {"default_scope": 16, "ctrl": 16, "inner": 17}
+    if raw is None:
+        return False, default_std, default_roles, ()
+    if not isinstance(raw, dict):
+        raise OdProfileError("telem_groups 必须为对象")
+
+    # 1. standard: 声明本板支持的标准组子集 (1..5, 16..17)
+    raw_std = raw.get("standard")
+    if raw_std is None:
+        std_ids = default_std
+    else:
+        if not isinstance(raw_std, list):
+            raise OdProfileError("telem_groups.standard 必须为整数列表")
+        seen_std: set[int] = set()
+        std_list: list[int] = []
+        for idx, item in enumerate(raw_std):
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise OdProfileError(f"telem_groups.standard[{idx}] 必须为整数")
+            if item not in _tp.ALL_STD_TELEM_IDS:
+                raise OdProfileError(
+                    f"telem_groups.standard[{idx}]={item} 不是合法的 SDK 标准遥测组号 (允许 {sorted(_tp.ALL_STD_TELEM_IDS)})"
+                )
+            if item in seen_std:
+                raise OdProfileError(f"telem_groups.standard 包含重复组号 {item}")
+            seen_std.add(item)
+            std_list.append(item)
+        std_ids = tuple(std_list)
+
+    # 2. custom: 声明板级自定义组 (JustFloat: 8..15, BIN32: 32..63)
+    raw_custom = raw.get("custom", [])
+    if not isinstance(raw_custom, list):
+        raise OdProfileError("telem_groups.custom 必须为列表")
+    custom_defs: list[OdTelemCustomDef] = []
+    seen_custom_ids: set[int] = set()
+    seen_codes: set[str] = set()
+    for ci, rc in enumerate(raw_custom):
+        cctx = f"telem_groups.custom[{ci}]"
+        if not isinstance(rc, dict):
+            raise OdProfileError(f"{cctx} 必须为对象")
+        gid = rc.get("id")
+        if isinstance(gid, bool) or not isinstance(gid, int):
+            raise OdProfileError(f"{cctx}.id 必须为整数")
+        if gid in seen_custom_ids:
+            raise OdProfileError(f"{cctx}.id={gid} 重复定义")
+        seen_custom_ids.add(gid)
+
+        code = rc.get("code")
+        if not isinstance(code, str) or not _IDENT_RE.match(code):
+            raise OdProfileError(f"{cctx}.code '{code}' 非法（须为字母开头标识符）")
+        if code.lower() in seen_codes:
+            raise OdProfileError(f"{cctx}.code '{code}' 重复定义")
+        seen_codes.add(code.lower())
+
+        mode = rc.get("mode")
+        if not isinstance(mode, str):
+            raise OdProfileError(f"{cctx}.mode 必须为字符串 ('justfloat' 或 'bin32')")
+
+        raw_fields = rc.get("fields")
+        if not isinstance(raw_fields, list) or not raw_fields:
+            raise OdProfileError(f"{cctx}.fields 必须为非空列表")
+        f_specs: list[_tp.FieldSpec] = []
+        for fi, rf in enumerate(raw_fields):
+            fctx = f"{cctx}.fields[{fi}]"
+            if not isinstance(rf, dict):
+                raise OdProfileError(f"{fctx} 必须为对象")
+            fname = rf.get("name")
+            if not isinstance(fname, str) or not _IDENT_RE.match(fname):
+                raise OdProfileError(f"{fctx}.name '{fname}' 非法")
+            funit = str(rf.get("unit", "")).strip()
+            fctype = rf.get("ctype")
+            fkind = rf.get("kind")
+            if not isinstance(fctype, str) or not isinstance(fkind, str):
+                raise OdProfileError(f"{fctx} 缺少字符串类型的 ctype 或 kind")
+            f_specs.append(_tp.FieldSpec(name=fname, unit=funit, ctype=fctype, kind=fkind))
+
+        live_raw = rc.get("live_fields", [])
+        if not isinstance(live_raw, list) or len(live_raw) > 2:
+            raise OdProfileError(f"{cctx}.live_fields 必须为长度 <= 2 的字段名列表")
+
+        when_pred = _parse_pred(rc.get("when"), f"{cctx}.when")
+        try:
+            schema = _tp.build_custom_telem_schema(
+                group_id=gid,
+                code=code,
+                mode=mode,
+                fields=tuple(f_specs),
+                desc=str(rc.get("desc", "")).strip(),
+                label=str(rc.get("label", "")).strip(),
+                flags_layout=str(rc.get("flags_layout", "obs_v2")).strip() or "obs_v2",
+                spd_field=rc.get("spd_field"),
+                iq_field=rc.get("iq_field"),
+                live_fields=live_raw,
+            )
+        except ValueError as e:
+            raise OdProfileError(f"{cctx}: {e}") from e
+        custom_defs.append(OdTelemCustomDef(schema=schema, when=when_pred))
+
+    # 3. roles: 语义角色到已声明组号的映射 (default_scope / ctrl / inner 等)
+    declared_ids = set(std_ids) | seen_custom_ids
+    roles: dict[str, int] = {}
+    raw_roles = raw.get("roles")
+    if raw_roles is not None:
+        if not isinstance(raw_roles, dict):
+            raise OdProfileError("telem_groups.roles 必须为对象")
+        for rkey, rval in raw_roles.items():
+            if not isinstance(rkey, str) or not _IDENT_RE.match(rkey):
+                raise OdProfileError(f"telem_groups.roles 键名 '{rkey}' 非法")
+            if isinstance(rval, bool) or not isinstance(rval, int):
+                raise OdProfileError(f"telem_groups.roles['{rkey}'] 必须为整数遥测组号")
+            if rval != 0 and rval not in declared_ids:
+                raise OdProfileError(
+                    f"telem_groups.roles['{rkey}']={rval} 未在 standard 或 custom 中声明"
+                )
+            roles[rkey] = rval
+
+    return True, std_ids, roles, tuple(custom_defs)
 
 
 def compute_schema_hash(objects: tuple[OdObjectDef, ...] | list[OdObjectDef]) -> int:
@@ -529,6 +682,8 @@ def parse_od_profile_dict(data: dict[str, Any], *, source_path: Path | None = No
             nvm_when=nvm_when,
         ))
 
+    has_telem_spec, telem_std_ids, telem_roles, telem_custom_defs = _parse_telem_groups(data.get("telem_groups"))
+
     objs_tuple = tuple(objects)
     shash = compute_schema_hash(objs_tuple)
     return OdProfile(
@@ -542,6 +697,10 @@ def parse_od_profile_dict(data: dict[str, Any], *, source_path: Path | None = No
         objects=objs_tuple,
         schema_hash=shash,
         source_path=source_path,
+        has_telem_spec=has_telem_spec,
+        telem_standard_ids=telem_std_ids,
+        telem_roles=telem_roles,
+        telem_custom_defs=telem_custom_defs,
     )
 
 
@@ -824,7 +983,60 @@ def run_self_test() -> None:
     ok3, k3, _ = verify_profile_against_board(prof, board_tag_str="TEST", fw_schema_hash=prof.schema_hash ^ 1)
     assert ok3 and k3 == "hash_mismatch"
 
-    print("OD_PROFILE_SELF_TEST_PASS (JSON 规则校验 + 固定域越界拦截 + FNV-1a 契约指纹 + 板型/哈希防呆)")
+    # 校验声明式 telem_groups 解析、条件过滤与错误拦截（且不改变 objects 契约指纹）
+    sample_telem = json.loads(json.dumps(sample_ok))
+    sample_telem["telem_groups"] = {
+        "standard": [1, 2, 3, 4, 5, 16, 17],
+        "roles": {"default_scope": 32, "ctrl": 32, "inner": 17},
+        "custom": [
+            {
+                "id": 8,
+                "code": "jf_demo",
+                "mode": "justfloat",
+                "when": {"sensor": ["HALL"]},
+                "fields": [
+                    {"name": "a", "unit": "PU", "ctype": "f32", "kind": "q16"},
+                    {"name": "b", "unit": "PU", "ctype": "f32", "kind": "q16"},
+                    {"name": "c", "unit": "PU", "ctype": "f32", "kind": "q16"},
+                    {"name": "d", "unit": "deg", "ctype": "f32", "kind": "angle_deg"},
+                ],
+            },
+            {
+                "id": 32,
+                "code": "bin_demo",
+                "mode": "bin32",
+                "flags_layout": "obs_v2",
+                "fields": [
+                    {"name": f"v{i}", "unit": "PU", "ctype": "i16", "kind": "q14"} for i in range(12)
+                ],
+            },
+        ],
+    }
+    prof_t = parse_od_profile_dict(sample_telem)
+    assert prof_t.schema_hash == prof.schema_hash
+    assert prof_t.has_telem_spec and prof_t.telem_roles["ctrl"] == 32
+    assert len(prof_t.evaluate_telem_custom(sensor_type=1)) == 2
+    assert len(prof_t.evaluate_telem_custom(sensor_type=4)) == 1
+    assert _tp.resolve_telem_role("ctrl", profile=prof_t) == 32
+    assert _tp.resolve_telem_role("inner", profile=prof_t) == 17
+
+    for bad_t in (
+        lambda d: d["telem_groups"].update({"standard": [1, 6]}),
+        lambda d: d["telem_groups"]["custom"][0].update({"id": 6}),
+        lambda d: d["telem_groups"]["custom"][1].update({"id": 19}),
+        lambda d: d["telem_groups"]["custom"][1]["fields"].pop(),
+        lambda d: d["telem_groups"]["roles"].update({"ctrl": 33}),
+    ):
+        dt = json.loads(json.dumps(sample_telem))
+        bad_t(dt)
+        try:
+            parse_od_profile_dict(dt)
+        except OdProfileError:
+            pass
+        else:
+            raise AssertionError("预期 telem_groups 校验抛出 OdProfileError 但未抛出")
+
+    print("OD_PROFILE_SELF_TEST_PASS (JSON 规则校验 + 固定域越界拦截 + 声明式 telem_groups + FNV-1a 契约指纹 + 板型/哈希防呆)")
 
 
 if __name__ == "__main__":

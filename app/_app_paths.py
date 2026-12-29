@@ -9,14 +9,16 @@ PMSM Workbench — 跨平台运行路径、版本元数据与操作系统集成�
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 APP_NAME = "PMSM Workbench"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.2.0"
 APP_BUNDLE_ID = "com.pmsm.workbench"
 APP_AUTHOR = "fatirzainakbar-afk"
 APP_LICENSE = "Apache-2.0"
@@ -98,6 +100,79 @@ def measurements_dir() -> Path:
     if ws is not None:
         return ws / "embedded" / "measurements"
     return user_data_dir() / "measurements"
+
+
+def sanitize_path_token(raw: str, fallback: str = "GENERIC") -> str:
+    """将板卡代号、工况编号或批次标签规范为跨平台安全 ASCII 目录名。"""
+    cleaned = re.sub(r"[^0-9A-Za-z._-]+", "_", (raw or "").strip()).strip("._-")
+    return cleaned or fallback
+
+
+def board_archive_dir(board_tag: str | None = None, *, create: bool = False) -> Path:
+    """返回指定板卡的一级归档目录 `<measurements_root>/<BOARD_TAG>`（未识别板卡回退 `GENERIC`）。"""
+    key = sanitize_path_token((board_tag or "").upper(), fallback="GENERIC")
+    d = measurements_dir() / key
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def resolve_experiment_archive_dir(
+    *,
+    board_tag: str | None,
+    exp_code: str,
+    exp_id: str,
+    batch_tag: str = "",
+    stamp: str | None = None,
+    create: bool = True,
+) -> tuple[Path, Path, bool]:
+    """
+    统一三级实验归档解析器（源码开发态与打包应用态共用）：
+      1. `<measurements_root>/<BOARD_TAG>/`：按板卡代号一级分类；
+      2. `<EXP_CODE>_<EXP_ID>/`：按专属工况编号精确检索，若该板卡下已存在 `<EXP_CODE>_*` 则直接复用，否则新建；
+      3. `<YYYYMMDD_HHMMSS>_<batch_tag>/`：单次执行批次目录，避免重复实验覆写旧数据。
+    返回 `(exp_dir, batch_dir, created_exp_dir)`。
+    """
+    bdir = board_archive_dir(board_tag, create=create)
+    code_tok = sanitize_path_token(exp_code.upper(), fallback="EXT")
+    id_tok = sanitize_path_token(exp_id, fallback="exp")
+    prefix = f"{code_tok}_"
+
+    exp_dir: Path | None = None
+    if bdir.is_dir():
+        for child in sorted(bdir.iterdir()):
+            if child.is_dir() and (child.name == code_tok or child.name.startswith(prefix)):
+                exp_dir = child
+                break
+
+    created_exp_dir = False
+    if exp_dir is None:
+        folder_name = f"{code_tok}_{id_tok}" if id_tok and id_tok.upper() != code_tok else code_tok
+        exp_dir = bdir / folder_name
+        created_exp_dir = True
+
+    ts = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    tag_tok = sanitize_path_token(batch_tag, fallback=id_tok)
+    batch_dir = exp_dir / f"{ts}_{tag_tok}"
+    if create:
+        batch_dir.mkdir(parents=True, exist_ok=True)
+    return exp_dir, batch_dir, created_exp_dir
+
+
+def param_ident_archive_dir(board_tag: str | None = None, *, create: bool = True) -> Path:
+    """返回指定板卡的离线参数辨识录波归档目录 `<measurements_root>/<BOARD_TAG>/PARAM_IDENT`。"""
+    d = board_archive_dir(board_tag, create=create) / "PARAM_IDENT"
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def scope_snap_archive_dir(board_tag: str | None = None, *, create: bool = True) -> Path:
+    """返回指定板卡的示波器手动导出快照目录 `<measurements_root>/<BOARD_TAG>/SCOPE_SNAP`。"""
+    d = board_archive_dir(board_tag, create=create) / "SCOPE_SNAP"
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def user_profiles_dir() -> Path:

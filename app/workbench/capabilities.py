@@ -28,6 +28,7 @@ if _TOOLS_DIR not in sys.path:
 import _bench_comm as bc  # noqa: E402
 import _modbus_core as mt  # noqa: E402
 import _od_profile as op  # noqa: E402
+import _telem_proto as tp  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,9 @@ class UiCapabilities:
     sensor_type: int | None
     has_adrc: bool
     telem_cmd_allowed: bool
+    board_profile: op.OdProfile | None = None
+    telem_groups: tuple[tp.TelemSchema, ...] = ()
+    default_telem_group: int = 16
 
     # Tab 4 子页2：离线电机本体参数辨识与闭环参数合理性核验能力
     avail_ident_elec: bool = False
@@ -192,22 +196,50 @@ def resolve_session_capabilities(
         fw_has_vel_mode = True
         fw_has_vector_ctrl = True
 
-    # 3. 解析传感器、速度环调节器与 Hall 同步核寄存器地址
+    # 3. 解析传感器、速度环调节器与观测输入同步核寄存器地址（支持全部有感模式）
     if eff_ident is not None:
         sensor_type: int | None = eff_ident.sensor_type
+        spd_reg_type: int | None = eff_ident.spd_reg_type
+        pos_reg_type: int | None = eff_ident.pos_reg_type
         fw_has_adrc = eff_ident.spd_reg_type == 4
         foc_freq_hz = eff_ident.foc_freq_hz or 20000
-        is_hall = eff_ident.sensor_type == mt.SENSOR_HALL
+        has_sensor = eff_ident.sensor_type != mt.SENSOR_NONE
         if board_profile is not None:
-            sync_obj = board_profile.find_by_role("spd_sync_mode")
-            sync_mode_addr: int | None = sync_obj.addr if (is_hall and sync_obj is not None) else None
+            sync_ev = next(
+                (
+                    ev
+                    for ev in board_profile.evaluate(
+                        sensor_type=eff_ident.sensor_type,
+                        spd_reg_type=eff_ident.spd_reg_type,
+                        pos_reg_type=eff_ident.pos_reg_type,
+                    )
+                    if ev.obj.role == "spd_sync_mode" and ev.active
+                ),
+                None,
+            )
+            sync_mode_addr: int | None = sync_ev.addr if (has_sensor and sync_ev is not None) else None
         else:
-            sync_mode_addr = mt.REG_SPD_SYNC_MODE if (is_hall and fw_has_adrc) else None
+            sync_mode_addr = mt.REG_SPD_SYNC_MODE if (has_sensor and fw_has_adrc) else None
     else:
         sensor_type = None
+        spd_reg_type = None
+        pos_reg_type = None
         fw_has_adrc = True
         foc_freq_hz = 20000
         sync_mode_addr = None
+
+    telem_groups = tuple(
+        tp.list_telem_schemas(
+            profile=board_profile,
+            has_bin32=has_bin32,
+            has_jf4=has_jf4,
+            sensor_type=sensor_type,
+            has_adrc=fw_has_adrc,
+            spd_reg_type=spd_reg_type,
+            pos_reg_type=pos_reg_type,
+        )
+    )
+    default_telem_group = tp.resolve_telem_role("default_scope", profile=board_profile, default=16)
 
     fw_has_sync_mode = sync_mode_addr is not None
     show_ctrl_mode_row = len(supported_modes) > 0
@@ -284,6 +316,9 @@ def resolve_session_capabilities(
         sensor_type=sensor_type,
         has_adrc=fw_has_adrc,
         telem_cmd_allowed=cmd_ok and fw_has_data_telem,
+        board_profile=board_profile,
+        telem_groups=telem_groups,
+        default_telem_group=default_telem_group,
         avail_ident_elec=(
             cmd_ok
             and bool(links.data_connected)

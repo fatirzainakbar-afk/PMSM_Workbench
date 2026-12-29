@@ -50,6 +50,7 @@ _TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+import _app_paths as ap  # noqa: E402
 import _bench_comm as bc  # noqa: E402
 import _param_ident as pi  # noqa: E402
 from workbench.capabilities import SessionCapabilities  # noqa: E402
@@ -62,7 +63,7 @@ from workbench.ident_runner import (  # noqa: E402
 )
 from workbench.live_engine import LiveTelemetryEngine  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
-from workbench.ui_utils import ManualNumberEdit  # noqa: E402
+from workbench.ui_utils import FlowLayout, ManualNumberEdit, configure_wrap_table  # noqa: E402
 
 # 固定展示的 8 项核心电机本体参数 + 2 项纯闭环动态测试槽位: (key, stage_label, name, symbol, si_unit)
 _PARAM_SLOTS: tuple[tuple[str, str, str, str, str], ...] = (
@@ -109,7 +110,8 @@ class ParamIdentWidget(QWidget):
         self._telem = telem
         self._ident: bc.SysIdentity | None = None
         self._caps: SessionCapabilities | None = None
-        self._last_synced_scale_sig: tuple[int, int, int] | None = None
+        self._iq_pull_lim_pu: float = 0.0
+        self._last_synced_scale_sig: tuple[int, int, int, int] | None = None
         self._cmd_linked = False
         self._cmd_disconnected_since_verify = False
         self._last_ident_sig: tuple[int, int, int, int] | None = None
@@ -184,9 +186,18 @@ class ParamIdentWidget(QWidget):
         if was_linked and (not linked):
             if self._session.verify_cur is not None or self._session.verify_spd is not None:
                 self._cmd_disconnected_since_verify = True
+            self._iq_pull_lim_pu = 0.0
             self._prompted_scale_board_key = None
         self._refresh_scale_banner()
         self._refresh_buttons()
+
+    def set_iq_pull_lim_pu(self, iq_pull_lim_pu: float) -> None:
+        """同步板卡当前 0x020E 牵引电流限幅 (PU)，用于锚定默认辨识激励安全上限。"""
+        val = float(iq_pull_lim_pu) if iq_pull_lim_pu > 0.0 else 0.0
+        if abs(val - self._iq_pull_lim_pu) < 1e-4:
+            return
+        self._iq_pull_lim_pu = val
+        self._sync_cfg_spinboxes_to_scale(force=False)
 
     def invalidate_closed_loop_state(self, reason: str = "检测到板卡参数环境变更") -> None:
         """板卡重连、软复位或对象字典修改时：保留电机本体辨识参数 (①~③)，清空旧固件闭环测试与对比报告。"""
@@ -261,12 +272,11 @@ class ParamIdentWidget(QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
 
-        # --- 1. 顶部操作栏（向导 + 分步触发 + 急停 + 本地复制/保存）---
-        top = QHBoxLayout()
-        top.setSpacing(6)
+        # --- 1. 顶部操作栏（流式折行，窄屏零横向溢出）---
+        top = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
 
         self.btn_run_all = QPushButton("▶ 全流程向导辨识")
-        self.btn_run_all.setMinimumWidth(132)
+        self.btn_run_all.setMinimumWidth(126)
         self.btn_run_all.setToolTip("依次执行：阶段1(静止电阻) → 阶段2(静止电感) → 人工安全确认 → 阶段3(空载旋转磁链与惯量)")
         self.btn_run_all.clicked.connect(lambda: self._start_task("all"))
         top.addWidget(self.btn_run_all)
@@ -304,42 +314,44 @@ class ParamIdentWidget(QWidget):
         self.btn_cfg.toggled.connect(lambda c: self.cfg_frame.setVisible(c))
         top.addWidget(self.btn_cfg)
 
-        top.addStretch(1)
-
         self.lbl_readonly_tag = QLabel("只读辨识 · 零参数写回")
         self.lbl_readonly_tag.setToolTip("全程仅通过域 1 运行指令采数拟合，不改写固件任何配置参数，亦不触发 NVM 脏态")
         top.addWidget(self.lbl_readonly_tag)
 
         self.btn_abort = QPushButton("⛔ 急停/中止")
-        self.btn_abort.setMinimumWidth(98)
+        self.btn_abort.setMinimumWidth(94)
         self.btn_abort.setEnabled(False)
+        self.btn_abort.setVisible(False)
         self.btn_abort.clicked.connect(lambda: self.abort_running("点击参数辨识中止按钮"))
         top.addWidget(self.btn_abort)
 
         self.btn_copy = QPushButton("复制结果表")
+        self.btn_copy.setEnabled(False)
+        self.btn_copy.setVisible(False)
         self.btn_copy.clicked.connect(self._on_copy_table)
         top.addWidget(self.btn_copy)
 
         self.btn_save_npz = QPushButton("保存录波 (.npz)")
+        self.btn_save_npz.setEnabled(False)
+        self.btn_save_npz.setVisible(False)
         self.btn_save_npz.clicked.connect(self._on_save_npz)
         top.addWidget(self.btn_save_npz)
         root.addLayout(top)
 
-        # --- 2. 硬件物理量程单行展示条（固件已提供时纯只读一行；缺失项才标红显示输入框并提示）---
+        # --- 2. 硬件物理量程展示条（允许自动折行）---
         self.scale_frame = QFrame()
         self.scale_frame.setObjectName("IdentScaleFrame")
         self.scale_frame.setFrameShape(QFrame.Shape.StyledPanel)
-        slay = QHBoxLayout(self.scale_frame)
+        slay = QVBoxLayout(self.scale_frame)
         slay.setContentsMargins(8, 4, 8, 4)
-        slay.setSpacing(10)
+        slay.setSpacing(4)
 
         self.lbl_scale_info = QLabel("硬件物理量程: 等待连接 CMD + DATA 通道...")
-        slay.addWidget(self.lbl_scale_info, 1)
+        self.lbl_scale_info.setWordWrap(True)
+        slay.addWidget(self.lbl_scale_info)
 
         self.manual_scale_box = QWidget()
-        mlay = QHBoxLayout(self.manual_scale_box)
-        mlay.setContentsMargins(0, 0, 0, 0)
-        mlay.setSpacing(6)
+        mlay = FlowLayout(self.manual_scale_box, margin=0, h_spacing=8, v_spacing=4)
 
         self._manual_field_widgets: dict[str, tuple[QLabel, ManualNumberEdit]] = {}
 
@@ -353,6 +365,10 @@ class ParamIdentWidget(QWidget):
             is_int: bool = False,
             width: int = 78,
         ) -> ManualNumberEdit:
+            pair = QWidget()
+            pl = QHBoxLayout(pair)
+            pl.setContentsMargins(0, 0, 0, 0)
+            pl.setSpacing(4)
             lbl = QLabel(caption)
             ed = ManualNumberEdit(
                 min_val=min_v,
@@ -364,8 +380,9 @@ class ParamIdentWidget(QWidget):
             ed.setToolTip(tip)
             ed.valueChanged.connect(lambda _v: self._on_manual_scale_live_banner())
             ed.editingFinished.connect(self._on_manual_scale_committed)
-            mlay.addWidget(lbl)
-            mlay.addWidget(ed)
+            pl.addWidget(lbl)
+            pl.addWidget(ed)
+            mlay.addWidget(pair)
             self._manual_field_widgets[fkey] = (lbl, ed)
             return ed
 
@@ -389,13 +406,11 @@ class ParamIdentWidget(QWidget):
         slay.addWidget(self.manual_scale_box)
         root.addWidget(self.scale_frame)
 
-        # --- 3. 可折叠物理单位安全激励限幅配置条 (A / V / rpm) ---
+        # --- 3. 可折叠物理单位安全激励限幅配置条 (流式折行) ---
         self.cfg_frame = QFrame()
         self.cfg_frame.setFrameShape(QFrame.Shape.StyledPanel)
         self.cfg_frame.setVisible(False)
-        clay = QHBoxLayout(self.cfg_frame)
-        clay.setContentsMargins(8, 5, 8, 5)
-        clay.setSpacing(8)
+        clay = FlowLayout(self.cfg_frame, margin=6, h_spacing=10, v_spacing=4)
 
         def _dspin(lo: float, hi: float, val: float, step: float, dec: int = 2) -> QDoubleSpinBox:
             sp = QDoubleSpinBox()
@@ -406,29 +421,32 @@ class ParamIdentWidget(QWidget):
             sp.setMaximumWidth(82)
             return sp
 
-        clay.addWidget(QLabel("测试目标电流(A):"))
+        def _add_cfg_pair(text: str, sp: QDoubleSpinBox) -> None:
+            w = QWidget()
+            hl = QHBoxLayout(w)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(4)
+            hl.addWidget(QLabel(text))
+            hl.addWidget(sp)
+            clay.addWidget(w)
+
         self.sp_target_i_a = _dspin(0.05, 500.0, 3.00, 0.25, 2)
-        clay.addWidget(self.sp_target_i_a)
+        _add_cfg_pair("测试目标电流(A):", self.sp_target_i_a)
 
-        clay.addWidget(QLabel("静止相压上限(V):"))
         self.sp_max_u_v = _dspin(0.20, 600.0, 5.00, 0.50, 2)
-        clay.addWidget(self.sp_max_u_v)
+        _add_cfg_pair("静止相压上限(V):", self.sp_max_u_v)
 
-        clay.addWidget(QLabel("旋转最高转速(rpm):"))
         self.sp_max_spd_rpm = _dspin(30.0, 60000.0, 480.0, 50.0, 0)
-        clay.addWidget(self.sp_max_spd_rpm)
+        _add_cfg_pair("旋转最高转速(rpm):", self.sp_max_spd_rpm)
 
-        clay.addWidget(QLabel("超速护栏(rpm):"))
         self.sp_spd_guard_rpm = _dspin(50.0, 80000.0, 650.0, 50.0, 0)
-        clay.addWidget(self.sp_spd_guard_rpm)
+        _add_cfg_pair("超速护栏(rpm):", self.sp_spd_guard_rpm)
 
-        clay.addWidget(QLabel("过流护栏(A):"))
         self.sp_i_guard_a = _dspin(0.10, 1000.0, 10.00, 0.50, 2)
-        clay.addWidget(self.sp_i_guard_a)
+        _add_cfg_pair("过流护栏(A):", self.sp_i_guard_a)
 
         self.chk_q_locked = QCheckBox("转轴已机械锁紧 (测 Lq 加长脉宽)")
         clay.addWidget(self.chk_q_locked)
-        clay.addStretch(1)
         root.addWidget(self.cfg_frame)
 
         # --- 4. 非阻塞页内安全门控确认条（进入阶段 3 空载旋转前亮起）---
@@ -449,13 +467,14 @@ class ParamIdentWidget(QWidget):
         glay.addLayout(self.gate_btn_row)
         root.addWidget(self.gate_bar)
 
-        # --- 5. 单行实时执行阶段与物理遥测状态条 ---
+        # --- 5. 实时执行阶段与物理遥测状态条 ---
         srow = QHBoxLayout()
         srow.setSpacing(10)
         self.lbl_stage_status = QLabel("就绪 — 连接 CMD + DATA 后可分步或一键辨识电机本体物理参数")
-        srow.addWidget(self.lbl_stage_status)
+        self.lbl_stage_status.setWordWrap(True)
+        srow.addWidget(self.lbl_stage_status, 1)
         self.lbl_live_telem = QLabel("")
-        srow.addWidget(self.lbl_live_telem, 1)
+        srow.addWidget(self.lbl_live_telem)
         root.addLayout(srow)
 
         # --- 6. 主工作区：上（双视图切换：实测参数表 / 显式对比分析表）+ 下（左物理单位检验图 + 右执行日志）---
@@ -466,8 +485,7 @@ class ParamIdentWidget(QWidget):
         ulay.setContentsMargins(0, 0, 0, 0)
         ulay.setSpacing(4)
 
-        uhdr = QHBoxLayout()
-        uhdr.setSpacing(6)
+        uhdr = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
         uhdr.addWidget(QLabel("结果视图:"))
         self.btn_view_meas = QPushButton("📋 辨识与闭环实测 (10项)")
         self.btn_view_meas.setCheckable(True)
@@ -481,9 +499,9 @@ class ParamIdentWidget(QWidget):
         self.btn_view_cmp.clicked.connect(lambda: self._switch_upper_view(1))
         uhdr.addWidget(self.btn_view_cmp)
 
-        uhdr.addSpacing(8)
         self.lbl_cmp_hint = QLabel("完成 ①~③ 参数辨识与 ④ 闭环动态测试后，点击顶栏「⑤ 参数对比分析」显式生成对照报告")
-        uhdr.addWidget(self.lbl_cmp_hint, 1)
+        self.lbl_cmp_hint.setWordWrap(True)
+        uhdr.addWidget(self.lbl_cmp_hint)
         ulay.addLayout(uhdr)
 
         self.upper_stack = QStackedWidget()
@@ -495,16 +513,13 @@ class ParamIdentWidget(QWidget):
         self.tbl_params.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.tbl_params.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tbl_params.verticalHeader().setVisible(False)
-        self.tbl_params.verticalHeader().setDefaultSectionSize(25)
-        self.tbl_params.setMinimumHeight(252)
+        self.tbl_params.setMinimumHeight(230)
         self.tbl_params.cellClicked.connect(self._on_param_row_clicked)
-        hdr = self.tbl_params.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self._params_tbl_adapter = configure_wrap_table(
+            self.tbl_params,
+            [(112, 13), (120, 15), (48, 6), (98, 12), (72, 9), (220, 45)],
+            min_row_h=26,
+        )
         self._init_param_table_rows()
         self.upper_stack.addWidget(self.tbl_params)
 
@@ -522,16 +537,13 @@ class ParamIdentWidget(QWidget):
         self.tbl_compare.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.tbl_compare.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tbl_compare.verticalHeader().setVisible(False)
-        self.tbl_compare.verticalHeader().setDefaultSectionSize(30)
-        self.tbl_compare.setMinimumHeight(252)
+        self.tbl_compare.setMinimumHeight(230)
         self.tbl_compare.cellClicked.connect(self._on_compare_row_clicked)
-        chdr = self.tbl_compare.horizontalHeader()
-        chdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self._compare_tbl_adapter = configure_wrap_table(
+            self.tbl_compare,
+            [(125, 16), (135, 18), (135, 18), (64, 8), (145, 20), (150, 20)],
+            min_row_h=34,
+        )
         self.upper_stack.addWidget(self.tbl_compare)
 
         ulay.addWidget(self.upper_stack, 1)
@@ -545,8 +557,7 @@ class ParamIdentWidget(QWidget):
         play.setContentsMargins(0, 0, 0, 0)
         play.setSpacing(4)
 
-        pbar = QHBoxLayout()
-        pbar.setSpacing(5)
+        pbar = FlowLayout(margin=0, h_spacing=5, v_spacing=4)
         pbar.addWidget(QLabel("拟合检验视图:"))
         self._plot_btns: dict[str, QPushButton] = {}
         for pkey, plabel in (
@@ -563,7 +574,6 @@ class ParamIdentWidget(QWidget):
             b.clicked.connect(lambda _c=False, k=pkey: self._switch_plot_mode(k))
             pbar.addWidget(b)
             self._plot_btns[pkey] = b
-        pbar.addStretch(1)
         play.addLayout(pbar)
 
         self.plot_widget = pg.PlotWidget()
@@ -780,11 +790,12 @@ class ParamIdentWidget(QWidget):
         )
 
     def _sync_cfg_spinboxes_to_scale(self, *, force: bool = False) -> None:
-        """当板卡物理量程变化时，按安全比例同步激励限幅框的物理上下限与默认值 (A / V / rpm)。"""
+        """当板卡物理量程或牵引电流限幅变化时，按安全比例同步激励限幅框的物理上下限与默认值 (A / V / rpm)。"""
         sc = self._current_scale()
         if not sc.is_valid_si:
             return
-        sig = (int(round(sc.vbase_v * 1000)), int(round(sc.ibase_a * 1000)), int(round(sc.spd_base_rpm)))
+        iq_lim_m = int(round(self._iq_pull_lim_pu * 1000))
+        sig = (int(round(sc.vbase_v * 1000)), int(round(sc.ibase_a * 1000)), int(round(sc.spd_base_rpm)), iq_lim_m)
         if (not force) and self._last_synced_scale_sig == sig:
             return
         self._last_synced_scale_sig = sig
@@ -793,8 +804,15 @@ class ParamIdentWidget(QWidget):
         vb = max(0.5, sc.vbase_v)
         nb = max(60.0, sc.spd_base_rpm)
 
-        self.sp_target_i_a.setRange(round(0.02 * ib, 3), round(0.40 * ib, 2))
-        self.sp_target_i_a.setValue(round(0.15 * ib, 2))
+        # 默认测试目标电流同时锚定 AFE 量程 (0.15*IBASE) 与板卡牵引电流限幅 (0.55*IQ_PULL_LIM，缺省封顶 3.0 A)，
+        # 避免高量程板卡 (如 33.5 A 交叉带 / 100 A 逆变器) 把小功率台架直流电源拉入限流欠压。
+        iq_lim_a = (self._iq_pull_lim_pu * ib) if self._iq_pull_lim_pu > 0.0 else 0.0
+        lo_i = round(0.02 * ib, 3)
+        hi_i = round(0.40 * ib, 2)
+        cap_i = (0.55 * iq_lim_a) if iq_lim_a > 0.0 else 3.00
+        def_i = max(lo_i, min(hi_i, min(0.15 * ib, cap_i)))
+        self.sp_target_i_a.setRange(lo_i, hi_i)
+        self.sp_target_i_a.setValue(round(def_i, 2))
 
         self.sp_max_u_v.setRange(round(0.04 * vb, 2), round(0.50 * vb, 2))
         self.sp_max_u_v.setValue(round(0.18 * vb, 2))
@@ -805,8 +823,12 @@ class ParamIdentWidget(QWidget):
         self.sp_spd_guard_rpm.setRange(round(0.25 * nb, 0), round(1.05 * nb, 0))
         self.sp_spd_guard_rpm.setValue(round(0.65 * nb, 0))
 
-        self.sp_i_guard_a.setRange(round(0.06 * ib, 2), round(0.80 * ib, 2))
-        self.sp_i_guard_a.setValue(round(0.50 * ib, 2))
+        lo_g = round(0.06 * ib, 2)
+        hi_g = round(0.80 * ib, 2)
+        cap_g = max(2.0 * iq_lim_a, 3.0 * def_i) if iq_lim_a > 0.0 else max(10.0, 3.0 * def_i)
+        def_g = max(lo_g, min(hi_g, min(0.50 * ib, cap_g)))
+        self.sp_i_guard_a.setRange(lo_g, hi_g)
+        self.sp_i_guard_a.setValue(round(def_g, 2))
 
     def _refresh_scale_banner(self) -> None:
         t = current_theme()
@@ -1065,7 +1087,14 @@ class ParamIdentWidget(QWidget):
         self.btn_verify.setEnabled(idle and (can_v_cur or can_v_spd))
         self.btn_compare.setEnabled(can_cmp)
         self.btn_compare.setToolTip(cmp_tip)
+        self.btn_abort.setVisible(self._running)
         self.btn_abort.setEnabled(self._running)
+        has_params = bool(self._session.all_params())
+        has_archives = bool(self._session.raw_archives)
+        self.btn_copy.setVisible(idle and has_params)
+        self.btn_copy.setEnabled(idle and has_params)
+        self.btn_save_npz.setVisible(idle and has_archives)
+        self.btn_save_npz.setEnabled(idle and has_archives)
         self.cfg_frame.setEnabled(idle)
         self.manual_scale_box.setEnabled(idle)
 
@@ -1296,6 +1325,7 @@ class ParamIdentWidget(QWidget):
         self.tbl_params.setItem(row, 3, it_si)
         self.tbl_params.setItem(row, 4, it_r2)
         self.tbl_params.setItem(row, 5, it_note)
+        self._params_tbl_adapter.schedule_reflow()
 
     def _on_stage1_result(self, res: Any) -> None:
         if not isinstance(res, pi.Stage1RsResult):
@@ -1372,6 +1402,7 @@ class ParamIdentWidget(QWidget):
             self.tbl_compare.setItem(row, 3, it_mis)
             self.tbl_compare.setItem(row, 4, it_dyn)
             self.tbl_compare.setItem(row, 5, it_concl)
+        self._compare_tbl_adapter.schedule_reflow()
 
     def _on_compare_row_clicked(self, row: int, _col: int) -> None:
         rep = self._session.comparison
@@ -1687,8 +1718,13 @@ class ParamIdentWidget(QWidget):
             QMessageBox.information(self, "暂无录波数据", "尚未采集任何参数辨识高速录波数据。")
             return
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        board_tag = self._ident.board_tag_str if (self._ident is not None and self._ident.board_tag_str) else "GENERIC"
+        default_dir = ap.param_ident_archive_dir(board_tag, create=True)
         fn, _ = QFileDialog.getSaveFileName(
-            self, "保存参数辨识原始录波", f"pmsm_param_ident_{stamp}.npz", "NumPy Archive (*.npz)"
+            self,
+            "保存参数辨识原始录波",
+            str(default_dir / f"pmsm_param_ident_{stamp}.npz"),
+            "NumPy Archive (*.npz)",
         )
         if not fn:
             return

@@ -111,6 +111,7 @@ class ChannelBarController(QGroupBox):
         self._last_port_sig: tuple[tuple[str, str, bool, str], ...] = ()
 
         self._board_identity: bc.SysIdentity | None = None
+        self._board_profile: op.OdProfile | None = None
         self._data_chan_info: tp.ChanIdInfo | None = None
         self._log_chan_info: tp.ChanIdInfo | None = None
         self._discover_busy = False
@@ -240,10 +241,10 @@ class ChannelBarController(QGroupBox):
         clay.setContentsMargins(8, 5, 8, 5)
         clay.setSpacing(4)
 
-        def _make_port_combo(min_w: int = 120) -> QComboBox:
+        def _make_port_combo(min_w: int = 96) -> QComboBox:
             cb = QComboBox()
             cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            cb.setMinimumContentsLength(12)
+            cb.setMinimumContentsLength(8)
             cb.setMinimumWidth(min_w)
             cb.view().setMinimumWidth(340)
             return cb
@@ -314,6 +315,7 @@ class ChannelBarController(QGroupBox):
         self.btn_conn_all.clicked.connect(self.start_auto_discover)
         row1.addWidget(self.btn_conn_all)
         self.btn_disc_all = QPushButton("全部断开")
+        self.btn_disc_all.setToolTip("一键断开当前已连接的全部 SDK 通道并释放串口 / SWD 桥接")
         self.btn_disc_all.clicked.connect(self.disconnect_all)
         row1.addWidget(self.btn_disc_all)
         clay.addLayout(row1)
@@ -358,6 +360,49 @@ class ChannelBarController(QGroupBox):
             self.btn_estop,
         )
         clay.addWidget(self._status_row_widget)
+        self._sync_connect_controls()
+
+    def _sync_connect_controls(self) -> None:
+        """统一维护顶栏连接类与断开类按钮互斥显隐及探测/握手期防并发锁定。"""
+        cmd_conn = self.modbus.is_connected()
+        data_conn = self.telem.is_connected()
+        log_conn = self.log_ser.is_connected()
+        any_connected = cmd_conn or data_conn or log_conn
+        any_connecting = self._cmd_connecting or self._data_connecting or self._log_connecting
+
+        # 全局右侧槽位严格互斥：未连显示「自动连接」，已连显示「全部断开」
+        if self._discover_busy:
+            self.btn_conn_all.setText("探测中...")
+            self.btn_conn_all.setEnabled(False)
+            self.btn_conn_all.setVisible(True)
+            self.btn_disc_all.setVisible(False)
+        elif any_connected:
+            self.btn_conn_all.setText("自动连接")
+            self.btn_conn_all.setEnabled(False)
+            self.btn_conn_all.setVisible(False)
+            self.btn_disc_all.setVisible(True)
+            self.btn_disc_all.setEnabled(not any_connecting)
+        else:
+            self.btn_conn_all.setText("自动连接")
+            self.btn_conn_all.setEnabled(not any_connecting)
+            self.btn_conn_all.setVisible(True)
+            self.btn_disc_all.setVisible(False)
+
+        # 单通道控件在自动探测或自身握手中临时锁定，杜绝手动与自动并发抢占串口
+        cmd_free = (not self._discover_busy) and (not self._cmd_connecting)
+        self.btn_mb_conn.setEnabled(cmd_free)
+        self.cb_mb_port.setEnabled(cmd_free and (not cmd_conn))
+        self.cb_mb_baud.setEnabled(cmd_free and (not cmd_conn))
+        self.sp_mb_id.setEnabled(cmd_free and (not cmd_conn))
+
+        data_free = (not self._discover_busy) and (not self._data_connecting)
+        self.btn_usb_conn.setEnabled(data_free)
+        self.cb_usb_port.setEnabled(data_free and (not data_conn))
+
+        log_free = (not self._discover_busy) and (not self._log_connecting)
+        self.btn_dbg_conn.setEnabled(log_free)
+        self.cb_dbg_port.setEnabled(log_free and (not log_conn))
+        self.cb_dbg_baud.setEnabled(log_free and (not log_conn))
 
     # =========================================================================
     # 状态胶囊与通道显隐（全部由 SessionCapabilities 统一投影，样式采用 state-key 缓存）
@@ -373,6 +418,7 @@ class ChannelBarController(QGroupBox):
         self.lbl_st_temp.setVisible(ui.show_pill_temp)
         self.lbl_st_telem.setVisible(ui.show_pill_telem)
         self._status_row_widget.setVisible(ui.show_status_row)
+        self._sync_connect_controls()
 
     def refresh_identity_header(
         self,
@@ -380,6 +426,7 @@ class ChannelBarController(QGroupBox):
         profile: op.OdProfile | None,
     ) -> None:
         self._board_identity = ident
+        self._board_profile = profile
         if ident is None:
             self.setTitle("通信连接")
             self.setToolTip(self._default_tip)
@@ -449,7 +496,7 @@ class ChannelBarController(QGroupBox):
                 self._telem_prev_crc = 0
                 self._telem_warn_until = 0.0
                 if self._telem_dormant:
-                    gname = mt.TELEM_GROUP_NAMES.get(self._telem_dormant_gid, str(self._telem_dormant_gid))
+                    gname = tp.describe_telem_group(self._telem_dormant_gid, profile=self._board_profile)
                     self.lbl_st_telem.setText("Telem: 页外休眠")
                     self.lbl_st_telem.setToolTip(
                         f"当前不在「实时监控」页，已向板卡临时关波 (0x0106=0) 以释放总线带宽；\n"
@@ -521,9 +568,13 @@ class ChannelBarController(QGroupBox):
         st_name = tp.MAIN_STATE_NAMES.get(sample.state, str(sample.state))
         self.lbl_st_state.setText(f"STATE: {st_name}")
         self.lbl_st_fault.setText(f"FAULT: 0x{sample.fault:X}")
-        self.lbl_st_fault.setToolTip(
-            f"故障位详情: {mt.decode_fault_bits(sample.fault)}" if sample.fault != 0 else "无锁存故障"
-        )
+        if sample.fault != 0:
+            tip = f"故障位详情: {mt.decode_fault_bits(sample.fault)}"
+            if sample.fault_snap is not None and sample.fault_snap.valid:
+                tip += f"\n首因黑匣子 (0xFE30): {mt.format_fault_snapshot(sample.fault_snap)}"
+            self.lbl_st_fault.setToolTip(tip)
+        else:
+            self.lbl_st_fault.setToolTip("无锁存故障")
         self.lbl_st_vbus.setText(f"Vbus: {sample.vbus_pu:.3f} PU")
         self.lbl_st_temp.setText(f"Temp: {sample.temp_c:.1f}°C")
         self.lbl_st_spd.setText(f"Spd: {sample.spd_pu:+.4f} PU")
@@ -726,6 +777,7 @@ class ChannelBarController(QGroupBox):
         self.sp_mb_id.setEnabled(True)
         self._release_rtt_if_unused()
         self._sync_baud_visibility()
+        self._sync_connect_controls()
         self._last_port_sig = ()
         self.sig_cmd_disconnected.emit()
         self.sig_links_changed.emit()
@@ -745,6 +797,7 @@ class ChannelBarController(QGroupBox):
         self.btn_usb_conn.blockSignals(False)
         self.cb_usb_port.setEnabled(True)
         self._release_rtt_if_unused()
+        self._sync_connect_controls()
         self._last_port_sig = ()
         if was_active:
             self.sig_data_disconnected.emit(False)
@@ -766,6 +819,7 @@ class ChannelBarController(QGroupBox):
         self.cb_dbg_baud.setEnabled(True)
         self._release_rtt_if_unused()
         self._sync_baud_visibility()
+        self._sync_connect_controls()
         self._last_port_sig = ()
         self.sig_links_changed.emit()
         self.sig_status_msg.emit(f"⚠ {reason}")
@@ -786,11 +840,8 @@ class ChannelBarController(QGroupBox):
                 return
 
             self._cmd_connecting = True
-            self.btn_mb_conn.setEnabled(False)
             self.btn_mb_conn.setText("握手中...")
-            self.cb_mb_port.setEnabled(False)
-            self.cb_mb_baud.setEnabled(False)
-            self.sp_mb_id.setEnabled(False)
+            self._sync_connect_controls()
             self.sig_status_msg.emit(f"⏳ CMD (Modbus) 正在握手 {dev} @ {baud} (ID={slave_id})...")
 
             def _hs_worker() -> None:
@@ -823,10 +874,8 @@ class ChannelBarController(QGroupBox):
             self._cmd_connecting = False
             self.modbus.disconnect()
             self.btn_mb_conn.setText("连接")
-            self.cb_mb_port.setEnabled(True)
-            self.cb_mb_baud.setEnabled(True)
-            self.sp_mb_id.setEnabled(True)
             self._release_rtt_if_unused()
+            self._sync_connect_controls()
             self._last_port_sig = ()
             self.sig_cmd_disconnected.emit()
             self.sig_links_changed.emit()
@@ -835,16 +884,13 @@ class ChannelBarController(QGroupBox):
 
     def _on_cmd_handshake_done(self, ok: bool, msg_or_dev: str, ident: Any) -> None:
         self._cmd_connecting = False
-        self.btn_mb_conn.setEnabled(True)
         if not ok or not isinstance(ident, bc.SysIdentity):
             self.btn_mb_conn.blockSignals(True)
             self.btn_mb_conn.setChecked(False)
             self.btn_mb_conn.setText("连接")
             self.btn_mb_conn.blockSignals(False)
-            self.cb_mb_port.setEnabled(True)
-            self.cb_mb_baud.setEnabled(True)
-            self.sp_mb_id.setEnabled(True)
             self._release_rtt_if_unused()
+            self._sync_connect_controls()
             self.sig_links_changed.emit()
             self.sig_status_msg.emit("✖ CMD (Modbus) 握手失败，已拒绝连接")
             QMessageBox.warning(self, "CMD (Modbus) 握手失败", msg_or_dev)
@@ -852,6 +898,7 @@ class ChannelBarController(QGroupBox):
 
         self._board_identity = ident
         self.btn_mb_conn.setText("断开")
+        self._sync_connect_controls()
 
         # 跨通道 UID32 一致性核验
         mismatches: list[str] = []
@@ -899,9 +946,8 @@ class ChannelBarController(QGroupBox):
         self.btn_usb_conn.blockSignals(True)
         self.btn_usb_conn.setChecked(True)
         self.btn_usb_conn.setText("断开")
-        self.btn_usb_conn.setEnabled(True)
         self.btn_usb_conn.blockSignals(False)
-        self.cb_usb_port.setEnabled(False)
+        self._sync_connect_controls()
         self._last_port_sig = ()
         self.sig_data_connected.emit()
         self.sig_links_changed.emit()
@@ -1093,9 +1139,8 @@ class ChannelBarController(QGroupBox):
                 QMessageBox.warning(self, "串口冲突", f"{dev} 已被本软件的 [{owner}] 占用。")
                 return
             self._data_connecting = True
-            self.btn_usb_conn.setEnabled(False)
             self.btn_usb_conn.setText("握手中...")
-            self.cb_usb_port.setEnabled(False)
+            self._sync_connect_controls()
             self.sig_status_msg.emit(f"⏳ DATA (遥测) 正在握手 {dev}...")
 
             def _hs_data() -> None:
@@ -1118,8 +1163,8 @@ class ChannelBarController(QGroupBox):
             self._data_chan_info = None
             self.telem.disconnect()
             self.btn_usb_conn.setText("连接")
-            self.cb_usb_port.setEnabled(True)
             self._release_rtt_if_unused()
+            self._sync_connect_controls()
             self._last_port_sig = ()
             self.sig_data_disconnected.emit(False)
             self.sig_links_changed.emit()
@@ -1128,14 +1173,13 @@ class ChannelBarController(QGroupBox):
 
     def _on_data_handshake_done(self, ok: bool, err: str, dev: str, ch_info: Any) -> None:
         self._data_connecting = False
-        self.btn_usb_conn.setEnabled(True)
         if not ok or not isinstance(ch_info, tp.ChanIdInfo):
             self.btn_usb_conn.blockSignals(True)
             self.btn_usb_conn.setChecked(False)
             self.btn_usb_conn.setText("连接")
             self.btn_usb_conn.blockSignals(False)
-            self.cb_usb_port.setEnabled(True)
             self._release_rtt_if_unused()
+            self._sync_connect_controls()
             self.sig_links_changed.emit()
             self.sig_status_msg.emit("✖ DATA 握手失败，已拒绝连接")
             QMessageBox.warning(
@@ -1150,8 +1194,8 @@ class ChannelBarController(QGroupBox):
             self.btn_usb_conn.setChecked(False)
             self.btn_usb_conn.setText("连接")
             self.btn_usb_conn.blockSignals(False)
-            self.cb_usb_port.setEnabled(True)
             self._release_rtt_if_unused()
+            self._sync_connect_controls()
             self.sig_links_changed.emit()
             QMessageBox.warning(self, "DATA (遥测) 连接失败", open_err)
 
@@ -1170,10 +1214,8 @@ class ChannelBarController(QGroupBox):
         self.btn_dbg_conn.blockSignals(True)
         self.btn_dbg_conn.setChecked(True)
         self.btn_dbg_conn.setText("断开")
-        self.btn_dbg_conn.setEnabled(True)
         self.btn_dbg_conn.blockSignals(False)
-        self.cb_dbg_port.setEnabled(False)
-        self.cb_dbg_baud.setEnabled(False)
+        self._sync_connect_controls()
         self._last_port_sig = ()
         self.sig_links_changed.emit()
         self.sig_status_msg.emit(f"✓ LOG 握手通过: {ch_info.board_tag} {ch_info.fw_ver_str} (UID={ch_info.uid32_hex}) @ {baud}")
@@ -1193,10 +1235,8 @@ class ChannelBarController(QGroupBox):
                 QMessageBox.warning(self, "串口冲突", f"{dev} 已被本软件的 [{owner}] 占用。")
                 return
             self._log_connecting = True
-            self.btn_dbg_conn.setEnabled(False)
             self.btn_dbg_conn.setText("握手中...")
-            self.cb_dbg_port.setEnabled(False)
-            self.cb_dbg_baud.setEnabled(False)
+            self._sync_connect_controls()
             self.sig_status_msg.emit(f"⏳ LOG (只读日志) 正在握手 {dev} @ {baud}...")
 
             def _hs_log() -> None:
@@ -1219,9 +1259,8 @@ class ChannelBarController(QGroupBox):
             self._log_chan_info = None
             self.log_ser.disconnect()
             self.btn_dbg_conn.setText("连接")
-            self.cb_dbg_port.setEnabled(True)
-            self.cb_dbg_baud.setEnabled(True)
             self._release_rtt_if_unused()
+            self._sync_connect_controls()
             self._last_port_sig = ()
             self.sig_links_changed.emit()
             self.sig_status_msg.emit("LOG (只读日志) 已断开")
@@ -1229,15 +1268,13 @@ class ChannelBarController(QGroupBox):
 
     def _on_log_handshake_done(self, ok: bool, err: str, dev: str, baud: int, ch_info: Any) -> None:
         self._log_connecting = False
-        self.btn_dbg_conn.setEnabled(True)
         if not ok or not isinstance(ch_info, tp.ChanIdInfo):
             self.btn_dbg_conn.blockSignals(True)
             self.btn_dbg_conn.setChecked(False)
             self.btn_dbg_conn.setText("连接")
             self.btn_dbg_conn.blockSignals(False)
-            self.cb_dbg_port.setEnabled(True)
-            self.cb_dbg_baud.setEnabled(True)
             self._release_rtt_if_unused()
+            self._sync_connect_controls()
             self.sig_links_changed.emit()
             self.sig_status_msg.emit("✖ LOG 握手失败，已拒绝连接")
             QMessageBox.warning(
@@ -1252,9 +1289,8 @@ class ChannelBarController(QGroupBox):
             self.btn_dbg_conn.setChecked(False)
             self.btn_dbg_conn.setText("连接")
             self.btn_dbg_conn.blockSignals(False)
-            self.cb_dbg_port.setEnabled(True)
-            self.cb_dbg_baud.setEnabled(True)
             self._release_rtt_if_unused()
+            self._sync_connect_controls()
             self.sig_links_changed.emit()
             QMessageBox.warning(self, "LOG (只读日志) 连接失败", open_err)
 
@@ -1270,8 +1306,7 @@ class ChannelBarController(QGroupBox):
         if self.btn_dbg_conn.isChecked() and not self.log_ser.is_connected():
             self.force_disconnect_debug("检测到 LOG (Debug) 串口已断开")
         self._discover_busy = True
-        self.btn_conn_all.setEnabled(False)
-        self.btn_conn_all.setText("探测中...")
+        self._sync_connect_controls()
         self.sig_discover_busy_changed.emit(True)
         cur_baud = int(self.cb_mb_baud.currentData() or 115200)
         log_baud = int(self.cb_dbg_baud.currentData() or 115200)
@@ -1301,8 +1336,7 @@ class ChannelBarController(QGroupBox):
 
     def _on_discover_done(self, results: list[Any], _busy: list[Any]) -> None:
         self._discover_busy = False
-        self.btn_conn_all.setEnabled(True)
-        self.btn_conn_all.setText("自动连接")
+        self._sync_connect_controls()
         self.sig_discover_busy_changed.emit(False)
 
         by_uid: dict[int, list[bc.PortProbeResult]] = {}
@@ -1370,6 +1404,7 @@ class ChannelBarController(QGroupBox):
                 self.sig_status_msg.emit(f"⚠ LOG 自动配对跳过: {err_l}")
 
         self._release_rtt_if_unused()
+        self._sync_connect_controls()
         self.invalidate_port_cache(rescan=True, probe_busy=False)
 
         head = cmd_r or group[0]
@@ -1381,25 +1416,39 @@ class ChannelBarController(QGroupBox):
 
     def disconnect_all(self) -> None:
         self.cancel_post_reboot_reconnect()
+        had_any = (
+            self.modbus.is_connected()
+            or self.telem.is_connected()
+            or self.log_ser.is_connected()
+            or self.btn_mb_conn.isChecked()
+            or self.btn_usb_conn.isChecked()
+            or self.btn_dbg_conn.isChecked()
+        )
+        if not had_any:
+            self._sync_connect_controls()
+            return
         self._port_scan_epoch += 1
-        if self.btn_usb_conn.isChecked():
+        if self.btn_usb_conn.isChecked() or self.telem.is_connected():
             self._data_connecting = False
             self._data_chan_info = None
             self.telem.disconnect()
             self.btn_usb_conn.blockSignals(True)
             self.btn_usb_conn.setChecked(False)
             self.btn_usb_conn.setText("连接")
-            self.btn_usb_conn.setEnabled(True)
             self.btn_usb_conn.blockSignals(False)
-            self.cb_usb_port.setEnabled(True)
             self.sig_data_disconnected.emit(True)
-        if self.btn_mb_conn.isChecked():
+        if self.btn_mb_conn.isChecked() or self.modbus.is_connected():
+            self.btn_mb_conn.blockSignals(True)
             self.btn_mb_conn.setChecked(False)
+            self.btn_mb_conn.blockSignals(False)
             self._on_toggle_modbus(False)
-        if self.btn_dbg_conn.isChecked():
+        if self.btn_dbg_conn.isChecked() or self.log_ser.is_connected():
+            self.btn_dbg_conn.blockSignals(True)
             self.btn_dbg_conn.setChecked(False)
+            self.btn_dbg_conn.blockSignals(False)
             self._on_toggle_debug(False)
         self._release_rtt_if_unused()
+        self._sync_connect_controls()
         self.invalidate_port_cache(rescan=True, probe_busy=False)
         self.sig_links_changed.emit()
-        self.sig_status_msg.emit("SDK 三通道已全部断开")
+        self.sig_status_msg.emit("SDK 通道已全部断开")

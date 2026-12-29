@@ -30,6 +30,7 @@ _TOOLS_DIR = str(Path(__file__).resolve().parent.parent.parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+import _app_paths as ap  # noqa: E402
 import _modbus_core as mt  # noqa: E402
 import _telem_capture as tc  # noqa: E402
 import _telem_proto as tp  # noqa: E402
@@ -149,7 +150,10 @@ class ExperimentContext:
             group_id,
             sensor_type=self.telem.sensor_type,
             has_adrc=self.telem.has_adrc,
-        ) or tp.TELEM_SCHEMAS[group_id]
+            profile=self.telem.board_profile,
+        )
+        if schema is None:
+            raise tc.AbortRunError(f"当前板卡未声明遥测组 {group_id} 的解码 Schema")
         # 复用统一无损切流护栏：先进入静默期再下发 DIV/GROUP，避免固件 s_FocSeq 归零与在途旧帧碰撞制造假丢包
         self.telem.begin_reconfig()
         try:
@@ -169,6 +173,8 @@ class ExperimentContext:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             self.check_abort("wait_stream")
+            if not self.telem.is_connected():
+                raise tc.AbortRunError("USB-CDC 遥测串口已断开")
             if self.telem.frame_counter() > base:
                 return schema
             time.sleep(0.015)
@@ -366,6 +372,7 @@ class ExperimentContext:
 class BaseExperiment(ABC):
     """科研工况插件抽象基类：每个新工况文件继承本类即可自动接入实验台。"""
 
+    exp_code: str = ""  # 面向归档的全局唯一命名空间编号，如 "STD_001" / "HALL_001" / "ABZ_001"
     exp_id: str = "base"
     name: str = "未命名工况"
     category: str = "通用"
@@ -373,6 +380,13 @@ class BaseExperiment(ABC):
     summary: str = ""
     requires_motion: bool = True
     default_tag: str = "exp"
+
+    def canonical_exp_code(self) -> str:
+        """返回规范化后的唯一工况归档编号（未显式声明 `exp_code` 的外部脚本自动回退 `EXT_<EXP_ID>`）。"""
+        raw = (self.exp_code or "").strip()
+        if raw:
+            return ap.sanitize_path_token(raw.upper(), fallback="EXT")
+        return ap.sanitize_path_token(f"EXT_{self.exp_id}".upper(), fallback="EXT")
 
     @abstractmethod
     def param_specs(self) -> list[ParamSpec]:

@@ -81,6 +81,7 @@ def _analyze_step_run(
 
 
 class SpeedStepResponseExperiment(BaseExperiment):
+    exp_code = "STD_001"
     exp_id = "speed_step_response"
     name = "速度阶跃响应与稳态测试（通用示例）"
     category = "通用标准"

@@ -37,17 +37,26 @@ from PySide6.QtWidgets import (
 )
 
 import _app_paths as ap
+import _telem_proto as tp
 from workbench.live_engine import LiveTelemetryEngine
 from workbench.theme import ThemeTokens, current_theme
-from workbench.ui_utils import DeviceBoundCombo, LINK_CMD, LINK_DATA, LINK_NONE
+from workbench.ui_utils import (
+    DeviceBoundCombo,
+    FlowLayout,
+    LINK_CMD,
+    LINK_DATA,
+    LINK_NONE,
+    apply_compact_combobox,
+)
 
 CHANNEL_PRESETS: dict[str, set[str]] = {
-    "速度跟踪": {"spd_ref", "spd_meas", "spd_corr", "spd_obs", "spd_filt"},
-    "ADRC同步": {"spd_corr", "spd_obs", "spd_dist_obs", "iq_ref", "iq_sync"},
+    "速度跟踪": {"spd_ref", "spd_meas", "spd_corr", "spd_obs", "spd_filt", "gt_spd"},
+    "ADRC同步": {"spd_corr", "spd_obs", "spd_dist_obs", "iq_ref", "iq_sync", "gt_spd"},
     "电流电压": {"iq_ref", "iq_fbk", "id_fbk", "uq_ref", "ud_ref"},
     "三相内环": {"ia_fbk", "ib_fbk", "ic_fbk", "iq_ref", "iq_fbk"},
     "霍尔几何": {"spd_meas", "spd_obs", "step_period", "raw_sector", "elec_angle", "mech_angle"},
-    "ABZ编码器": {"raw_count", "pos_in_rev", "elec_angle", "mech_angle", "z_latched"},
+    "编码器": {"raw_count", "pos_in_rev", "elec_angle", "mech_angle", "gt_elec", "gt_mech", "step_period"},
+    "真值对照": {"spd_ref", "spd_meas", "spd_corr", "spd_obs", "gt_spd", "elec_angle", "gt_elec", "obs_mode"},
 }
 
 
@@ -66,6 +75,9 @@ class ScopeWidget(QWidget):
         self._board_foc_hz = 20000
         self._board_sensor_type: int | None = None
         self._board_has_adrc = True
+        self._board_profile: Any = None
+        self._board_tag: str = ""
+        self._telem_groups: tuple[tp.TelemSchema, ...] = ()
         self._telem_commit_fn: Callable[[int, int, bool, bool], bool] | None = None
         self._paused = False
         self._offline_mode = False
@@ -114,18 +126,15 @@ class ScopeWidget(QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
 
-        # --- 顶部工具条 ---
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
+        # --- 顶部工具条（流式折行，窄屏零横向溢出）---
+        bar = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
 
         self._lbl_telem_src = QLabel("遥测源:")
         bar.addWidget(self._lbl_telem_src)
         self.cb_group = DeviceBoundCombo()
         self._rebuild_group_items()
         self.cb_group.sync_confirmed(("off", 0), force=True)
-        self.cb_group.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.cb_group.setMinimumContentsLength(14)
-        self.cb_group.setMinimumWidth(155)
+        apply_compact_combobox(self.cb_group, min_chars=12, min_width=145, expanding=False)
         self.cb_group.set_commit_handler(self._on_group_commit)
         bar.addWidget(self.cb_group)
 
@@ -135,9 +144,7 @@ class ScopeWidget(QWidget):
         for d, lbl in ((1, "1 (20kHz)"), (2, "2 (10kHz)"), (4, "4 (5kHz)"), (10, "10 (2kHz)"), (20, "20 (1kHz)")):
             self.cb_div.addItem(lbl, d)
         self.cb_div.sync_confirmed(1, force=True)
-        self.cb_div.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.cb_div.setMinimumContentsLength(9)
-        self.cb_div.setMinimumWidth(98)
+        apply_compact_combobox(self.cb_div, min_chars=8, min_width=92, expanding=False)
         self.cb_div.set_commit_handler(self._on_div_commit)
         bar.addWidget(self.cb_div)
 
@@ -205,7 +212,6 @@ class ScopeWidget(QWidget):
         self.btn_export.clicked.connect(self._on_export_snapshot)
         bar.addWidget(self.btn_export)
 
-        bar.addStretch(1)
         root.addLayout(bar)
 
         # --- 主体：左侧通道面板 + 右侧波形与 FFT ---
@@ -223,7 +229,7 @@ class ScopeWidget(QWidget):
         preset_row.setSpacing(4)
         self.cb_preset = QComboBox()
         self.cb_preset.addItems(
-            ["快捷视图...", "速度跟踪", "ADRC同步", "电流电压", "三相内环", "霍尔几何", "ABZ编码器", "全选", "清空"]
+            ["快捷视图...", "速度跟踪", "ADRC同步", "电流电压", "三相内环", "霍尔几何", "编码器", "真值对照", "全选", "清空"]
         )
         self.cb_preset.currentTextChanged.connect(self._on_preset_selected)
         preset_row.addWidget(self.cb_preset)
@@ -235,6 +241,7 @@ class ScopeWidget(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._ch_container = QWidget()
         self._ch_layout = QVBoxLayout(self._ch_container)
@@ -387,9 +394,9 @@ class ScopeWidget(QWidget):
 
         self.cb_fft_ch.clear()
         default_on = (
-            {"spd_ref", "spd_meas", "spd_corr", "spd_obs", "spd_dist_obs", "iq_ref", "iq_sync"}
+            {"spd_ref", "spd_meas", "spd_corr", "spd_obs", "spd_dist_obs", "iq_ref", "iq_sync", "gt_spd"}
             if self._board_has_adrc
-            else {"spd_ref", "spd_meas", "spd_filt", "iq_ref", "iq_fbk"}
+            else {"spd_ref", "spd_meas", "spd_filt", "iq_ref", "iq_fbk", "gt_spd"}
         )
         has_default_match = any(n in default_on for n in names)
         t = current_theme()
@@ -410,13 +417,13 @@ class ScopeWidget(QWidget):
 
             chk = QCheckBox(f"{name}" + (f" ({unit})" if unit else ""))
             chk.setChecked((name in default_on) if has_default_match else (idx < 4))
-            chk.setStyleSheet(f"QCheckBox {{ color: {color}; font-size: 12px; }}")
+            chk.setStyleSheet(f"QCheckBox {{ color: {color}; font-size: 11.5px; }}")
             rlay.addWidget(chk, 1)
 
             val_lbl = QLabel("—")
             val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            val_lbl.setMinimumWidth(62)
-            val_lbl.setStyleSheet(f"font-family:Menlo,monospace; font-size:11px; color:{t.text_primary};")
+            val_lbl.setMinimumWidth(50)
+            val_lbl.setStyleSheet(f"font-family:Menlo,monospace; font-size:10.5px; color:{t.text_primary};")
             rlay.addWidget(val_lbl)
 
             self._ch_layout.addWidget(row)
@@ -520,31 +527,22 @@ class ScopeWidget(QWidget):
         self._telem_commit_fn = fn
 
     def _rebuild_group_items(self) -> None:
-        """按板卡能力掩码仅展示当前固件支持的遥测源（不支持的条目直接隐去，不留灰置死项）。"""
-        is_hall_ok = self._board_sensor_type in (None, 1)
+        """完全按 SessionCapabilities / od_profile.json 声明的遥测组构建下拉列表（零板型硬编码）。"""
+        schemas = self._telem_groups
+        if not schemas:
+            schemas = tuple(
+                tp.list_telem_schemas(
+                    profile=self._board_profile,
+                    has_bin32=self._board_has_bin32,
+                    has_jf4=self._board_has_jf4,
+                    sensor_type=self._board_sensor_type,
+                    has_adrc=self._board_has_adrc,
+                )
+            )
         items: list[tuple[str, Any]] = [("0: OFF (板卡遥测已关闭)", ("off", 0))]
-        if self._board_has_bin32:
-            items.append((
-                "16: BIN_ADRC (12ch 32B 推荐)" if self._board_has_adrc else "16: BIN_CTRL (12ch 32B 推荐)",
-                ("bin32", 16),
-            ))
-            if is_hall_ok:
-                items.append(("17: BIN_HALL_GEO (32B 几何捕获)", ("bin32", 17)))
-            items.append(("18: BIN_FOC_INNER (12ch 内环)", ("bin32", 18)))
-        if self._board_has_jf4:
-            items.append(("1: JF SPEED (4ch)", ("justfloat", 1)))
-            if self._board_has_adrc:
-                items.append(("2: JF ADRC (4ch)", ("justfloat", 2)))
-            items.append(("3: JF CURR (4ch)", ("justfloat", 3)))
-            items.append(("4: JF PHASE (4ch)", ("justfloat", 4)))
-            items.append(("5: JF PWM (4ch)", ("justfloat", 5)))
-            if self._board_sensor_type == 4:
-                lbl6 = "6: JF ABZ (4ch)"
-            elif self._board_sensor_type == 1:
-                lbl6 = "6: JF HALL (4ch)"
-            else:
-                lbl6 = "6: JF SENSOR (4ch)"
-            items.append((lbl6, ("justfloat", 6)))
+        for sc in schemas:
+            proto = "bin32" if sc.is_binary else "justfloat"
+            items.append((sc.display_label, (proto, sc.group_id)))
         self.cb_group.set_items(items, fallback_data=("off", 0))
 
     def set_board_caps(
@@ -555,13 +553,21 @@ class ScopeWidget(QWidget):
         has_jf4: bool = True,
         sensor_type: int | None = None,
         has_adrc: bool = True,
+        profile: Any = None,
+        telem_groups: tuple[tp.TelemSchema, ...] = (),
     ) -> None:
-        """按 0xFE00 系统自描述更新分频频率标签、传感器/控制架构感知的遥测条目与快捷视图。"""
+        """按 0xFE00 系统自描述与外部 od_profile.json 更新分频频率标签、遥测下拉项与快捷视图。"""
         self._board_has_bin32 = bool(has_bin32)
         self._board_has_jf4 = bool(has_jf4)
         self._board_sensor_type = sensor_type
         self._board_has_adrc = bool(has_adrc)
-        self._engine.set_board_context(sensor_type=sensor_type, has_adrc=self._board_has_adrc)
+        self._board_profile = profile
+        self._telem_groups = tuple(telem_groups)
+        self._engine.set_board_context(
+            sensor_type=sensor_type,
+            has_adrc=self._board_has_adrc,
+            profile=profile,
+        )
         self._rebuild_group_items()
 
         if foc_freq_hz > 0:
@@ -580,11 +586,15 @@ class ScopeWidget(QWidget):
         self._refresh_preset_items()
 
     def _refresh_preset_items(self) -> None:
-        """依据板卡能力 (Hall/ADRC) 与当前流实际通道动态仅展示可用的快捷视图。"""
+        """依据板卡能力、声明遥测组字段与当前流实际通道动态仅展示可用的快捷视图（零板型硬编码）。"""
         col_set = set(self._col_names)
+        declared_cols: set[str] = set()
+        for sc in self._telem_groups:
+            declared_cols.update(f.name for f in sc.fields)
         is_hall_ok = self._board_sensor_type in (None, 1)
-        is_abz_ok = self._board_sensor_type in (None, 4)
-        ordered_presets = ("速度跟踪", "ADRC同步", "电流电压", "三相内环", "霍尔几何", "ABZ编码器")
+        is_enc_ok = self._board_sensor_type in (None, 2, 4)
+        has_gt_cols = bool({"gt_spd", "gt_elec", "gt_mech"} & (col_set | declared_cols))
+        ordered_presets = ("速度跟踪", "ADRC同步", "电流电压", "三相内环", "霍尔几何", "编码器", "真值对照")
         want_items: list[str] = ["快捷视图..."]
         for txt in ordered_presets:
             cap_ok = True
@@ -592,8 +602,10 @@ class ScopeWidget(QWidget):
                 cap_ok = self._board_has_adrc
             elif txt == "霍尔几何":
                 cap_ok = is_hall_ok
-            elif txt == "ABZ编码器":
-                cap_ok = is_abz_ok
+            elif txt == "编码器":
+                cap_ok = is_enc_ok
+            elif txt == "真值对照":
+                cap_ok = has_gt_cols
             col_ok = (not col_set) or bool(CHANNEL_PRESETS[txt] & col_set)
             if cap_ok and col_ok:
                 want_items.append(txt)
@@ -611,6 +623,12 @@ class ScopeWidget(QWidget):
     def apply_capabilities(self, caps: Any) -> None:
         """按统一 SessionCapabilities 裁剪示波器遥测源与分频工具条（无 DATA_TELEM 能力时彻底隐出）。"""
         ui = caps.ui
+        ident = getattr(caps, "identity", None)
+        prof = getattr(ui, "board_profile", None)
+        self._board_tag = (
+            (ident.board_tag_str if ident is not None and getattr(ident, "board_tag_str", "") else "")
+            or (str(getattr(prof, "board_tag", "") or "").strip() if prof is not None else "")
+        )
         self._fw_has_data_telem = bool(caps.engine.fw_has_data_telem)
         self.set_board_caps(
             foc_freq_hz=ui.foc_freq_hz,
@@ -618,6 +636,8 @@ class ScopeWidget(QWidget):
             has_jf4=ui.has_jf4,
             sensor_type=ui.sensor_type,
             has_adrc=ui.has_adrc,
+            profile=prof,
+            telem_groups=getattr(ui, "telem_groups", ()),
         )
 
     def _sync_telem_bar_state(self) -> None:
@@ -1099,7 +1119,7 @@ class ScopeWidget(QWidget):
             if not np.issubdtype(arr.dtype, np.number):
                 continue
             parts = k.rsplit("_", 1)
-            if len(parts) == 2 and parts[1] in ("PU", "deg", "ticks", "code", "idx", "sign"):
+            if len(parts) == 2 and parts[1] in ("PU", "deg", "ticks", "ms", "code", "idx", "sign", "bits"):
                 short, unit = parts[0], parts[1]
             else:
                 short, unit = k, ""
@@ -1119,7 +1139,8 @@ class ScopeWidget(QWidget):
         self._on_tick(force=True)
 
     def _on_open_npz(self) -> None:
-        default_dir = str(ap.measurements_dir())
+        bdir = ap.board_archive_dir(self._board_tag, create=False) if self._board_tag else ap.measurements_dir()
+        default_dir = str(bdir if bdir.is_dir() else ap.measurements_dir())
         fn, _ = QFileDialog.getOpenFileName(self, "打开科研采集 .npz 文件", default_dir, "NumPy Archive (*.npz)")
         if fn:
             self.load_npz_file(fn)
@@ -1136,8 +1157,7 @@ class ScopeWidget(QWidget):
         if len(exp_t) == 0:
             return
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        default_dir = ap.measurements_dir()
-        default_dir.mkdir(parents=True, exist_ok=True)
+        default_dir = ap.scope_snap_archive_dir(self._board_tag or "GENERIC", create=True)
         fn, _ = QFileDialog.getSaveFileName(
             self,
             "导出当前示波器窗口快照",

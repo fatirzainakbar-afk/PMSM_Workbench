@@ -374,12 +374,13 @@ def _save_bin32_npz_and_csv(
     if csv_path is None:
         return
     field_cols = [f.col_name for f in schema.fields]
-    header = ["idx", "seq", "foc_tick", "t_foc_s", "rx_t_s", "phase", "main_state", "hall_raw", "new_edge", "spd_valid", *field_cols]
+    aux_flag_key = "hall_raw" if schema.flags_layout == "hall_v1" else "obs_mode"
+    header = ["idx", "seq", "foc_tick", "t_foc_s", "rx_t_s", "phase", "main_state", aux_flag_key, "new_edge", "spd_valid", *field_cols]
     t_arr = cols["t_foc_s"]
     seq_arr = cols["seq"]
     tick_arr = cols["foc_tick"]
     st_arr = cols["main_state"]
-    hr_arr = cols["hall_raw"]
+    hr_arr = cols[aux_flag_key]
     ne_arr = cols["new_edge"]
     sv_arr = cols["spd_valid"]
     f_arrs = [cols[c] for c in field_cols]
@@ -472,7 +473,108 @@ def _save_bin32_plot(
 
     fig, axes = plt.subplots(4, 1, sharex=True, figsize=(12, 8.6), dpi=135)
 
-    if schema.group_id == 16:  # BIN_ADRC / BIN_CTRL (12ch)
+    if "gt_spd_PU" in cols and "spd_obs_PU" in cols:  # 带真值的控制/ADRC 帧 (如 bin_cb_adrc)
+        axes[0].plot(ts, cols["gt_spd_PU"], linewidth=0.95, color="black", label="gt_spd")
+        axes[0].plot(ts, cols["spd_meas_PU"], linewidth=0.55, alpha=0.45, color="tab:gray", label="spd_meas")
+        if "spd_corr_PU" in cols:
+            axes[0].plot(ts, cols["spd_corr_PU"], linewidth=0.75, color="tab:cyan", label="spd_corr")
+        axes[0].plot(ts, cols["spd_obs_PU"], linewidth=0.90, color="tab:blue", label="spd_obs (z1)")
+        if "spd_ref_PU" in cols:
+            axes[0].plot(ts, cols["spd_ref_PU"], linewidth=0.85, linestyle="--", color="tab:red", label="spd_ref")
+        axes[0].set_ylabel("Speed (PU)", fontsize=9)
+        axes[0].legend(loc="upper right", fontsize=7.0, ncol=5)
+
+        axes[1].plot(ts, cols["iq_ref_PU"], linewidth=0.85, color="tab:blue", label="iq_ref")
+        axes[1].plot(ts, cols["iq_fbk_PU"], linewidth=0.60, alpha=0.55, color="tab:gray", label="iq_fbk")
+        if "spd_dist_obs_PU" in cols:
+            axes[1].plot(ts, cols["spd_dist_obs_PU"], linewidth=0.85, color="tab:green", label="z2 (dist)")
+        axes[1].set_ylabel("Iq / Z2 (PU)", fontsize=9)
+        axes[1].legend(loc="upper right", fontsize=7.5, ncol=3)
+
+        axes[2].plot(ts, cols["elec_angle_deg"], linewidth=0.7, color="tab:blue", label="elec_angle")
+        if "gt_elec_deg" in cols:
+            axes[2].plot(ts, cols["gt_elec_deg"], linewidth=0.7, linestyle="--", color="tab:orange", label="gt_elec")
+        axes[2].set_ylabel("ElecAngle (deg)", fontsize=9)
+        axes[2].legend(loc="upper right", fontsize=7.5, ncol=2)
+
+        axes[3].step(ts, cols["main_state"], where="post", linewidth=0.85, color="tab:red", label="MainState")
+        axes[3].set_ylabel("MainState", fontsize=8.5, color="tab:red")
+        axes[3].set_ylim(-0.5, 8.5)
+        axes[3].legend(loc="upper left", fontsize=7.5)
+        if "obs_mode" in cols:
+            ax3r = axes[3].twinx()
+            ax3r.step(ts, cols["obs_mode"], where="post", linewidth=0.85, color="tab:purple", label="ObsMode (0/1/2)")
+            ax3r.set_ylabel("ObsMode", fontsize=8.5, color="tab:purple")
+            ax3r.set_ylim(-0.5, 2.5)
+            ax3r.legend(loc="upper right", fontsize=7.5)
+    elif "gt_spd_PU" in cols and "step_period_ms" in cols:  # 编码器谐波标定与真值对齐 (如 bin_cb_enc_cal)
+        axes[0].plot(ts, cols["gt_spd_PU"], linewidth=0.95, color="black", label="gt_spd")
+        axes[0].plot(ts, cols["spd_meas_PU"], linewidth=0.60, alpha=0.55, color="tab:gray", label="spd_meas")
+        if "spd_corr_PU" in cols:
+            axes[0].plot(ts, cols["spd_corr_PU"], linewidth=0.85, color="tab:blue", label="spd_corr")
+        axes[0].set_ylabel("Speed (PU)", fontsize=9)
+        axes[0].legend(loc="upper right", fontsize=7.5, ncol=3)
+
+        axes[1].plot(ts, cols["step_period_ms"], linewidth=0.85, color="tab:orange", label="step_period (ms)")
+        axes[1].set_ylabel("Step Period\n(ms)", fontsize=9)
+        axes[1].legend(loc="upper right", fontsize=7.5)
+
+        axes[2].plot(ts, cols["elec_angle_deg"], linewidth=0.7, color="tab:blue", label="elec_angle")
+        if "gt_elec_deg" in cols:
+            axes[2].plot(ts, cols["gt_elec_deg"], linewidth=0.7, linestyle="--", color="tab:orange", label="gt_elec")
+        axes[2].set_ylabel("ElecAngle (deg)", fontsize=9)
+        axes[2].legend(loc="upper right", fontsize=7.5, ncol=2)
+
+        axes[3].plot(ts, cols["mech_angle_deg"], linewidth=0.7, color="tab:green", label="mech_angle")
+        if "gt_mech_deg" in cols:
+            axes[3].plot(ts, cols["gt_mech_deg"], linewidth=0.7, linestyle="--", color="tab:red", label="gt_mech")
+        axes[3].set_ylabel("MechAngle (deg)", fontsize=9)
+        axes[3].legend(loc="upper right", fontsize=7.5, ncol=2)
+    elif "step_period_ms" in cols and "spd_obs_PU" in cols:  # Hall 几何捕获 (如 bin_hall_geo)
+        axes[0].plot(ts, cols["spd_meas_PU"], linewidth=0.6, alpha=0.5, color="tab:gray", label="spd_meas")
+        axes[0].plot(ts, cols["spd_obs_PU"], linewidth=0.9, color="tab:blue", label="spd_obs")
+        axes[0].set_ylabel("Speed (PU)", fontsize=9)
+        axes[0].legend(loc="upper right", fontsize=7.5, ncol=2)
+
+        axes[1].plot(ts, cols["step_period_ms"], linewidth=0.8, color="tab:orange", label="step_period")
+        axes[1].set_ylabel("Step Period\n(ms)", fontsize=9)
+        axes[1].legend(loc="upper right", fontsize=7.5)
+
+        axes[2].plot(ts, cols["elec_angle_deg"], linewidth=0.7, color="tab:blue", label="elec_angle")
+        axes[2].plot(ts, cols["mech_angle_deg"], linewidth=0.8, color="tab:green", label="mech_angle")
+        axes[2].set_ylabel("Angle (deg)", fontsize=9)
+        axes[2].legend(loc="upper right", fontsize=7.5, ncol=2)
+
+        axes[3].plot(ts, cols["iq_ref_PU"], linewidth=0.8, color="tab:blue", label="iq_ref")
+        axes[3].plot(ts, cols["iq_fbk_PU"], linewidth=0.6, alpha=0.6, color="tab:gray", label="iq_fbk")
+        axes[3].plot(ts, cols["spd_dist_obs_PU"], linewidth=0.8, color="tab:green", label="z2")
+        axes[3].set_ylabel("Iq / Z2 (PU)", fontsize=9)
+        axes[3].legend(loc="upper right", fontsize=7.5, ncol=3)
+    elif "ia_fbk_PU" in cols and "pwm_a_ticks" in cols:  # 17: BIN_INNER
+        axes[0].plot(ts, cols["ia_fbk_PU"], linewidth=0.7, label="ia")
+        axes[0].plot(ts, cols["ib_fbk_PU"], linewidth=0.7, label="ib")
+        axes[0].plot(ts, cols["ic_fbk_PU"], linewidth=0.7, label="ic")
+        axes[0].set_ylabel("Iabc (PU)", fontsize=9)
+        axes[0].legend(loc="upper right", fontsize=7.5, ncol=3)
+
+        axes[1].plot(ts, cols["iq_ref_PU"], linewidth=0.85, label="iq_ref")
+        axes[1].plot(ts, cols["iq_fbk_PU"], linewidth=0.7, alpha=0.7, label="iq_fbk")
+        axes[1].plot(ts, cols["id_ref_PU"], linewidth=0.8, linestyle="--", label="id_ref")
+        axes[1].plot(ts, cols["id_fbk_PU"], linewidth=0.7, alpha=0.7, label="id_fbk")
+        axes[1].set_ylabel("Idq (PU)", fontsize=9)
+        axes[1].legend(loc="upper right", fontsize=7.5, ncol=4)
+
+        axes[2].plot(ts, cols["uq_ref_PU"], linewidth=0.8, label="uq_ref")
+        axes[2].plot(ts, cols["ud_ref_PU"], linewidth=0.8, label="ud_ref")
+        axes[2].set_ylabel("Udq (PU)", fontsize=9)
+        axes[2].legend(loc="upper right", fontsize=7.5, ncol=2)
+
+        axes[3].plot(ts, cols["pwm_a_ticks"], linewidth=0.7, label="pwm_a")
+        axes[3].plot(ts, cols["pwm_b_ticks"], linewidth=0.7, label="pwm_b")
+        axes[3].plot(ts, cols["pwm_c_ticks"], linewidth=0.7, label="pwm_c")
+        axes[3].set_ylabel("PWM (ticks)", fontsize=9)
+        axes[3].legend(loc="upper right", fontsize=7.5, ncol=3)
+    elif "spd_ref_PU" in cols and "uq_ref_PU" in cols:  # 16: BIN_ADRC / BIN_CTRL (12ch)
         axes[0].plot(ts, cols["spd_meas_PU"], linewidth=0.55, alpha=0.45, color="tab:gray", label="spd_meas")
         if "spd_corr_PU" in cols:
             axes[0].plot(ts, cols["spd_corr_PU"], linewidth=0.75, alpha=0.80, color="tab:cyan", label="spd_corr")
@@ -511,52 +613,17 @@ def _save_bin32_plot(
         ax3r = axes[3].twinx()
         ax3r.step(ts, cols["main_state"], where="post", linewidth=0.8, color="tab:red", alpha=0.75, label="MainState")
         ax3r.set_ylabel("MainState", fontsize=8.5, color="tab:red")
-        ax3r.set_ylim(-0.5, 7.5)
+        ax3r.set_ylim(-0.5, 8.5)
         ax3r.legend(loc="upper right", fontsize=7.5)
-    elif schema.group_id == 17:  # HALL_GEO
-        axes[0].plot(ts, cols["spd_meas_PU"], linewidth=0.6, alpha=0.5, color="tab:gray", label="spd_meas")
-        axes[0].plot(ts, cols["spd_obs_PU"], linewidth=0.9, color="tab:blue", label="spd_obs")
-        axes[0].set_ylabel("Speed (PU)", fontsize=9)
-        axes[0].legend(loc="upper right", fontsize=7.5, ncol=2)
-
-        axes[1].plot(ts, cols["step_period_ticks"], linewidth=0.8, color="tab:orange", label="step_period")
-        axes[1].set_ylabel("Hall Period\n(ticks)", fontsize=9)
-        axes[1].legend(loc="upper right", fontsize=7.5)
-
-        axes[2].plot(ts, cols["elec_angle_deg"], linewidth=0.7, color="tab:blue", label="elec_angle")
-        axes[2].plot(ts, cols["mech_angle_deg"], linewidth=0.8, color="tab:green", label="mech_angle")
-        axes[2].set_ylabel("Angle (deg)", fontsize=9)
-        axes[2].legend(loc="upper right", fontsize=7.5, ncol=2)
-
-        axes[3].plot(ts, cols["iq_ref_PU"], linewidth=0.8, color="tab:blue", label="iq_ref")
-        axes[3].plot(ts, cols["iq_fbk_PU"], linewidth=0.6, alpha=0.6, color="tab:gray", label="iq_fbk")
-        axes[3].plot(ts, cols["spd_dist_obs_PU"], linewidth=0.8, color="tab:green", label="z2")
-        axes[3].set_ylabel("Iq / Z2 (PU)", fontsize=9)
-        axes[3].legend(loc="upper right", fontsize=7.5, ncol=3)
-    else:  # 18: FOC_INNER
-        axes[0].plot(ts, cols["ia_fbk_PU"], linewidth=0.7, label="ia")
-        axes[0].plot(ts, cols["ib_fbk_PU"], linewidth=0.7, label="ib")
-        axes[0].plot(ts, cols["ic_fbk_PU"], linewidth=0.7, label="ic")
-        axes[0].set_ylabel("Iabc (PU)", fontsize=9)
-        axes[0].legend(loc="upper right", fontsize=7.5, ncol=3)
-
-        axes[1].plot(ts, cols["iq_ref_PU"], linewidth=0.85, label="iq_ref")
-        axes[1].plot(ts, cols["iq_fbk_PU"], linewidth=0.7, alpha=0.7, label="iq_fbk")
-        axes[1].plot(ts, cols["id_ref_PU"], linewidth=0.8, linestyle="--", label="id_ref")
-        axes[1].plot(ts, cols["id_fbk_PU"], linewidth=0.7, alpha=0.7, label="id_fbk")
-        axes[1].set_ylabel("Idq (PU)", fontsize=9)
-        axes[1].legend(loc="upper right", fontsize=7.5, ncol=4)
-
-        axes[2].plot(ts, cols["uq_ref_PU"], linewidth=0.8, label="uq_ref")
-        axes[2].plot(ts, cols["ud_ref_PU"], linewidth=0.8, label="ud_ref")
-        axes[2].set_ylabel("Udq (PU)", fontsize=9)
-        axes[2].legend(loc="upper right", fontsize=7.5, ncol=2)
-
-        axes[3].plot(ts, cols["pwm_a_ticks"], linewidth=0.7, label="pwm_a")
-        axes[3].plot(ts, cols["pwm_b_ticks"], linewidth=0.7, label="pwm_b")
-        axes[3].plot(ts, cols["pwm_c_ticks"], linewidth=0.7, label="pwm_c")
-        axes[3].set_ylabel("PWM (ticks)", fontsize=9)
-        axes[3].legend(loc="upper right", fontsize=7.5, ncol=3)
+    else:  # 任意第三方自定义 BIN32 组：自动分组绘制前 4 组字段
+        fcols = [f.col_name for f in schema.fields if f.col_name in cols]
+        chunk = max(1, (len(fcols) + 3) // 4)
+        for ax_i in range(4):
+            seg = fcols[ax_i * chunk : (ax_i + 1) * chunk]
+            for cname in seg:
+                axes[ax_i].plot(ts, cols[cname], linewidth=0.8, label=cname)
+            if seg:
+                axes[ax_i].legend(loc="upper right", fontsize=7.5, ncol=min(3, len(seg)))
 
     for ax_i, ax in enumerate(axes):
         ax.grid(True, linestyle=":", linewidth=0.5, alpha=0.7)
@@ -870,25 +937,26 @@ def _select_scenarios_interactive() -> list[str]:
     return items
 
 
-def _select_groups_interactive() -> list[int]:
+def _select_groups_interactive(profile: Any = None) -> list[int]:
+    schemas = tp.list_telem_schemas(profile=profile)
+    by_id = {sc.group_id: sc for sc in schemas}
+    default_gid = tp.resolve_telem_role("default_scope", profile=profile, default=16)
     print("\n  ── 选择遥测通道组 (0x0106) ──")
-    print("  [32 B 定点二进制科研帧 — 自带 seq 拍号 / MainState / HallEdge / CRC16]")
-    for gid in (16, 17, 18):
-        spec = tp.TELEM_SCHEMAS[gid]
-        tag = "（默认推荐）" if gid == 16 else ""
-        print(f"    [{gid:2d}] {spec.code.upper():<13s} {spec.desc}{tag}")
+    print("  [32 B 定点二进制科研帧 — 自带 seq 拍号 / MainState / ObsMode / CRC16]")
+    for sc in (s for s in schemas if s.is_binary):
+        tag = "（默认推荐）" if sc.group_id == default_gid else ""
+        print(f"    [{sc.group_id:2d}] {sc.code.upper():<14s} {sc.desc}{tag}")
     print("  [VOFA+ 4 通道 JustFloat 目视组]")
-    for gid in (1, 2, 3, 4, 5, 6):
-        spec = tp.TELEM_SCHEMAS[gid]
-        print(f"    [{gid:2d}] {spec.code.upper():<13s} {spec.desc}")
-    raw = input("  输入组号或逗号列表 [默认 16]: ").strip()
+    for sc in (s for s in schemas if not s.is_binary):
+        print(f"    [{sc.group_id:2d}] {sc.code.upper():<14s} {sc.desc}")
+    raw = input(f"  输入组号或逗号列表 [默认 {default_gid}]: ").strip()
     if not raw:
-        return [16]
+        return [default_gid]
     groups: list[int] = []
     for tok in raw.split(","):
         tok = tok.strip()
-        if not tok.isdigit() or int(tok) not in tp.TELEM_SCHEMAS:
-            raise ValueError(f"无效遥测组号: {tok}（支持 1..6 或 16..18）")
+        if not tok.isdigit() or int(tok) not in by_id:
+            raise ValueError(f"无效遥测组号: {tok}（当前板卡可选 {sorted(by_id)}）")
         gid = int(tok)
         if gid not in groups:
             groups.append(gid)
@@ -913,8 +981,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--div", type=int, default=1, help="采样分频 0x011C (1..20, 默认 1 = 20 kHz)")
     parser.add_argument("--scenarios", default=None, help="逗号分隔工况列表: stop_free,stop_brake,reverse,step,passive")
-    parser.add_argument("--groups", default=None, help="逗号分隔遥测组号: 16..18(32B二进制) 或 1..6(VOFA+)")
-    parser.add_argument("--sync-mode", type=int, default=None, choices=(0, 1, 2, 3), help="临时设置 Hall 输入同步核 0x030E (0..3)")
+    parser.add_argument("--groups", default=None, help="逗号分隔遥测组号: 16..17/32..63(32B二进制) 或 1..5/8..15(VOFA+)")
+    parser.add_argument("--sync-mode", type=int, default=None, choices=(0, 1, 2, 3), help="临时设置观测输入同步核 0x030E (0..3)")
     parser.add_argument("--speed", type=float, default=0.30, help="一段目标速度幅值 PU (默认 0.30)")
     parser.add_argument("--speed2", type=float, default=0.50, help="step 工况二段速度幅值 PU (默认 0.50)")
     parser.add_argument("--pre", type=float, default=0.20, help="启机前预采时长 s (默认 0.20)")
@@ -968,11 +1036,11 @@ def main(argv: list[str] | None = None, *, propagate_cancel: bool = False) -> in
 
         if args.groups is not None:
             groups = [int(g.strip()) for g in args.groups.split(",") if g.strip()]
-            if not groups or any(g not in tp.TELEM_SCHEMAS for g in groups):
-                print("错误: --groups 仅支持 1..6 (JustFloat) 或 16..18 (32B 二进制)。")
+            if not groups:
+                print("错误: --groups 不能为空。")
                 return 2
         else:
-            groups = _select_groups_interactive()
+            groups = None
     except bc.UserQuitError:
         if propagate_cancel:
             raise
@@ -988,7 +1056,44 @@ def main(argv: list[str] | None = None, *, propagate_cancel: bool = False) -> in
         print(f"错误: 无法打开 Modbus 串口 {mb_dev}")
         return 1
 
-    usb = tp.TelemStreamReceiver(usb_dev, args.baud)
+    import _od_profile as op
+
+    board_profile: Any = None
+    ident = modbus.read_sys_identity()
+    if ident is not None:
+        board_profile = op.auto_discover_profile(ident.board_tag_str, ident.od_schema_hash)
+        if ident.foc_freq_hz > 0 and args.fs_hz == _read_default_foc_freq_hz():
+            args.fs_hz = float(ident.foc_freq_hz)
+
+    try:
+        if groups is None:
+            groups = _select_groups_interactive(board_profile)
+        resolved_schemas: dict[int, tp.TelemSchema] = {}
+        for gid in groups:
+            sc = tp.resolve_telem_schema(
+                gid,
+                sensor_type=(ident.sensor_type if ident is not None else None),
+                has_adrc=(ident.spd_reg_type == 4 if ident is not None else True),
+                profile=board_profile,
+            )
+            if sc is None:
+                modbus.close()
+                print(f"错误: 未知遥测组号 {gid}（当前板卡未声明该组 Schema）。")
+                return 2
+            resolved_schemas[gid] = sc
+    except bc.UserQuitError:
+        modbus.close()
+        if propagate_cancel:
+            raise
+        print("\n已取消采集。")
+        return 0
+    except (KeyboardInterrupt, ValueError) as exc:
+        modbus.close()
+        if str(exc):
+            print(f"\n已退出: {exc}")
+        return 1
+
+    usb = tp.TelemStreamReceiver(usb_dev, args.baud, fs_foc_hz=args.fs_hz)
     ok, err = usb.open()
     if not ok:
         modbus.close()
@@ -1004,8 +1109,19 @@ def main(argv: list[str] | None = None, *, propagate_cancel: bool = False) -> in
 
     safe_tag = re.sub(r"[^0-9A-Za-z._-]+", "_", args.tag.strip()) or "diag"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = Path(args.out) if args.out else (ap.measurements_dir() / f"{stamp}_pmsm_eval_{safe_tag}")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.out:
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        cli_board_tag = ident.board_tag_str if (ident is not None and ident.board_tag_str) else "GENERIC"
+        _, out_dir, _ = ap.resolve_experiment_archive_dir(
+            board_tag=cli_board_tag,
+            exp_code="CLI_001",
+            exp_id="cli_capture",
+            batch_tag=safe_tag,
+            stamp=stamp,
+            create=True,
+        )
 
     runs: list[dict[str, Any]] = []
     try:
@@ -1032,15 +1148,15 @@ def main(argv: list[str] | None = None, *, propagate_cancel: bool = False) -> in
         print(f"  Modbus 口  : {mb_dev} @ {args.baud} bps (Addr={args.addr})")
         print(f"  USB 遥测口 : {usb_dev}")
         print(f"  目标工况   : {', '.join(scenarios)}")
-        print(f"  遥测通道组 : {', '.join(f'{g}({tp.TELEM_SCHEMAS[g].code})' for g in groups)} | div={args.div}")
+        print(f"  遥测通道组 : {', '.join(f'{g}({resolved_schemas[g].code})' for g in groups)} | div={args.div}")
         if cur_sm is not None:
             sm_str = mt.SPD_SYNC_MODE_NAMES.get(cur_sm, str(cur_sm))
-            print(f"  Hall 同步核: sync={cur_sm}({sm_str})")
+            print(f"  观测同步核 : sync={cur_sm}({sm_str})")
         print(f"  输出目录   : {out_dir}")
         print("==================================================================")
 
         for gid in groups:
-            schema = tp.TELEM_SCHEMAS[gid]
+            schema = resolved_schemas[gid]
             for scenario in scenarios:
                 runs.append(_run_single_capture(scenario, schema, modbus, usb, out_dir, args))
     except (bc.UserQuitError, KeyboardInterrupt):

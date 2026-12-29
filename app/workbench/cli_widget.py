@@ -42,6 +42,7 @@ if _TOOLS_DIR not in sys.path:
 import _modbus_cli as mcli  # noqa: E402
 import _modbus_core as mt  # noqa: E402
 import _od_profile as op  # noqa: E402
+import _telem_proto as tp  # noqa: E402
 from workbench.comm_hub import ModbusService  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
 from workbench.ui_utils import LINK_CMD, is_fixed_core_addr  # noqa: E402
@@ -87,7 +88,7 @@ _HELP_TEXT = """常用快捷命令 (与 pmsm_cli console 同源，回车立即�
   状态观测 : stat | id | spd [pu] | vbus | params | gains | regs [0|1|2|3|0xFE]
   启停控制 : en | dis | clr | mode [0..6|idle|trq|vel|pos|volt|vf|lock]
              stopmode [0|1|free|brake] | sync [0..3]
-  遥测控制 : telem [0..6|16..18] | div [1..20]   (自动同步上方示波器解码!)
+  遥测控制 : telem [0|1..5|8..15|16..17|32..63] | div [1..20]   (自动同步上方示波器解码!)
   矢量/位置: udq <ud> <uq> | idq <id> <iq> | vf <step_pu> | pos <ticks>
   系统维护 : save (NVM存盘并核验) | reset (延迟安全软复位)
   底层读写 : r <addr|name> [cnt=2] | w <addr|name> <u16> | w32 <addr|name> <s32> | wq <addr|name> <pu>
@@ -681,7 +682,7 @@ class ModbusCliWidget(QWidget):
                 if self._profile is not None and sync_obj is None:
                     self.sig_output.emit(
                         "err",
-                        f"✖ 当前板卡描述文件 ({self._profile.board_tag}) 未定义 Hall 观测同步核 (spd_sync_mode)，禁止操作",
+                        f"✖ 当前板卡描述文件 ({self._profile.board_tag}) 未定义观测同步核 (spd_sync_mode)，禁止操作",
                     )
                     return
                 sync_addr = sync_obj.addr if sync_obj is not None else mt.REG_SPD_SYNC_MODE
@@ -699,7 +700,7 @@ class ModbusCliWidget(QWidget):
                         self.sig_board_cmd_written.emit(sync_addr, v)
                     self.sig_output.emit(
                         "ok" if ok else "err",
-                        f"✓ Hall 同步核 → {v} ({mt.SPD_SYNC_MODE_NAMES.get(v, 'UNKNOWN')})" if ok else f"✖ 写入失败: {resp}",
+                        f"✓ 观测同步核 → {v} ({mt.SPD_SYNC_MODE_NAMES.get(v, 'UNKNOWN')})" if ok else f"✖ 写入失败: {resp}",
                     )
                 return
 
@@ -708,14 +709,14 @@ class ModbusCliWidget(QWidget):
                     ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_TELEM_GROUP, 2, show_raw=show_raw, slave_id=sid)
                     if ok and regs is not None:
                         g = mt.regs_to_u32(regs[0], regs[1])
-                        self.sig_output.emit("ok", f"TELEM_GROUP = {g} ({mt.TELEM_GROUP_NAMES.get(g, 'CUSTOM')})")
+                        self.sig_output.emit("ok", f"TELEM_GROUP = {g} ({tp.describe_telem_group(g, profile=self._profile)})")
                     else:
                         self.sig_output.emit("err", f"✖ 读取失败: {resp}")
                 else:
                     g = mt.parse_uint(parts[1])
                     ok, resp = self._call_mcli(mcli.tx_write_u16, client, mt.REG_TELEM_GROUP, g, show_raw=show_raw, slave_id=sid)
                     if ok:
-                        self.sig_output.emit("ok", f"✓ 遥测组 → {g} ({mt.TELEM_GROUP_NAMES.get(g, 'CUSTOM')})")
+                        self.sig_output.emit("ok", f"✓ 遥测组 → {g} ({tp.describe_telem_group(g, profile=self._profile)})")
                         self.sig_telem_changed.emit(g, -1)
                     else:
                         self.sig_output.emit("err", f"✖ 切换失败: {resp}")

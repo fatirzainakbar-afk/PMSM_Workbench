@@ -52,7 +52,12 @@ from workbench.comm_hub import ModbusService  # noqa: E402
 from workbench.live_engine import LiveTelemetryEngine  # noqa: E402
 from workbench.param_ident_widget import ParamIdentWidget  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
-from workbench.ui_utils import ManualNumberEdit, ThreadStdoutRouter  # noqa: E402
+from workbench.ui_utils import (  # noqa: E402
+    FlowLayout,
+    ManualNumberEdit,
+    ThreadStdoutRouter,
+    configure_wrap_table,
+)
 
 
 # =============================================================================
@@ -339,15 +344,14 @@ class _BenchSuitePane(QWidget):
         root.setContentsMargins(8, 6, 8, 6)
         root.setSpacing(6)
 
-        # --- 1. 顶部模式选择与启停栏 ---
-        top = QHBoxLayout()
-        top.setSpacing(6)
+        # --- 1. 顶部模式选择与启停栏（流式折行）---
+        top = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
 
         top.addWidget(QLabel("验收模式:"))
         self.cb_preset = QComboBox()
         self.cb_preset.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.cb_preset.setMinimumContentsLength(22)
-        self.cb_preset.setMinimumWidth(230)
+        self.cb_preset.setMinimumContentsLength(20)
+        self.cb_preset.setMinimumWidth(215)
         for key, label, _ in _PRESET_ITEMS:
             self.cb_preset.addItem(label, key)
         self.cb_preset.currentIndexChanged.connect(self._on_preset_changed)
@@ -364,28 +368,29 @@ class _BenchSuitePane(QWidget):
         self.btn_params.toggled.connect(lambda c: self.params_frame.setVisible(c))
         top.addWidget(self.btn_params)
 
-        top.addStretch(1)
-
         self.lbl_mode_hint = QLabel("单口 CMD 模式")
         top.addWidget(self.lbl_mode_hint)
 
         self.btn_start = QPushButton("▶ 开始验收")
-        self.btn_start.setMinimumWidth(98)
+        self.btn_start.setMinimumWidth(94)
         self.btn_start.clicked.connect(self._on_start_clicked)
         top.addWidget(self.btn_start)
 
         self.btn_abort = QPushButton("⛔ 急停/中止")
-        self.btn_abort.setMinimumWidth(98)
+        self.btn_abort.setMinimumWidth(94)
         self.btn_abort.setEnabled(False)
+        self.btn_abort.setVisible(False)
         self.btn_abort.clicked.connect(lambda: self.abort_running("点击台架中止按钮"))
         top.addWidget(self.btn_abort)
 
         self.btn_export = QPushButton("导出报告")
+        self.btn_export.setEnabled(False)
+        self.btn_export.setVisible(False)
         self.btn_export.clicked.connect(self._on_export_report)
         top.addWidget(self.btn_export)
         root.addLayout(top)
 
-        # --- 1b. 固件物理参数单行展示条（固件已提供极对数时纯只读展示；缺失时标红显示手动输入框）---
+        # --- 1b. 固件物理参数展示条（允许自动折行）---
         self.fw_info_frame = QFrame()
         self.fw_info_frame.setObjectName("BenchFwInfoFrame")
         self.fw_info_frame.setFrameShape(QFrame.Shape.StyledPanel)
@@ -393,6 +398,7 @@ class _BenchSuitePane(QWidget):
         flay.setContentsMargins(8, 4, 8, 4)
         flay.setSpacing(10)
         self.lbl_fw_info = QLabel("固件物理参数: 未连接板卡（连接 CMD 后自动从固件自描述区读取）")
+        self.lbl_fw_info.setWordWrap(True)
         flay.addWidget(self.lbl_fw_info, 1)
 
         self.manual_pp_box = QWidget()
@@ -415,13 +421,11 @@ class _BenchSuitePane(QWidget):
         flay.addWidget(self.manual_pp_box)
         root.addWidget(self.fw_info_frame)
 
-        # --- 2. 可折叠安全激励参数条 ---
+        # --- 2. 可折叠安全激励参数条（流式折行）---
         self.params_frame = QFrame()
         self.params_frame.setFrameShape(QFrame.Shape.StyledPanel)
         self.params_frame.setVisible(False)
-        play = QHBoxLayout(self.params_frame)
-        play.setContentsMargins(8, 5, 8, 5)
-        play.setSpacing(8)
+        play = FlowLayout(self.params_frame, margin=6, h_spacing=10, v_spacing=4)
 
         def _dspin(lo: float, hi: float, val: float, step: float, dec: int = 3) -> QDoubleSpinBox:
             sp = QDoubleSpinBox()
@@ -432,26 +436,29 @@ class _BenchSuitePane(QWidget):
             sp.setMaximumWidth(80)
             return sp
 
-        play.addWidget(QLabel("开环电压 U_open(PU):"))
+        def _add_p_pair(text: str, sp: QDoubleSpinBox) -> None:
+            w = QWidget()
+            hl = QHBoxLayout(w)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(4)
+            hl.addWidget(QLabel(text))
+            hl.addWidget(sp)
+            play.addWidget(w)
+
         self.sp_u_open = _dspin(0.02, 0.25, 0.08, 0.01)
-        play.addWidget(self.sp_u_open)
+        _add_p_pair("开环电压 U_open(PU):", self.sp_u_open)
 
-        play.addWidget(QLabel("转矩验证 Iq(PU):"))
         self.sp_iq_test = _dspin(0.005, 0.20, 0.015, 0.005)
-        play.addWidget(self.sp_iq_test)
+        _add_p_pair("转矩验证 Iq(PU):", self.sp_iq_test)
 
-        play.addWidget(QLabel("速度闭环 Vel(PU):"))
         self.sp_vel_pu = _dspin(0.05, 0.60, 0.20, 0.05, 2)
-        play.addWidget(self.sp_vel_pu)
+        _add_p_pair("速度闭环 Vel(PU):", self.sp_vel_pu)
 
-        play.addWidget(QLabel("超速护栏(PU):"))
         self.sp_spd_guard = _dspin(0.20, 1.20, 0.60, 0.05, 2)
-        play.addWidget(self.sp_spd_guard)
+        _add_p_pair("超速护栏(PU):", self.sp_spd_guard)
 
-        play.addWidget(QLabel("过流护栏(PU):"))
         self.sp_iq_guard = _dspin(0.05, 1.00, 0.30, 0.05, 2)
-        play.addWidget(self.sp_iq_guard)
-        play.addStretch(1)
+        _add_p_pair("过流护栏(PU):", self.sp_iq_guard)
         root.addWidget(self.params_frame)
 
         # --- 3. 非阻塞页内安全门控确认条（默认隐藏，等待人工确认时亮起）---
@@ -507,13 +514,11 @@ class _BenchSuitePane(QWidget):
         self.tbl_cases.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.tbl_cases.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tbl_cases.verticalHeader().setVisible(False)
-        hdr = self.tbl_cases.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self._cases_tbl_adapter = configure_wrap_table(
+            self.tbl_cases,
+            [(72, 9), (74, 9), (150, 22), (62, 8), (58, 7), (200, 45)],
+            min_row_h=26,
+        )
         vsplit.addWidget(self.tbl_cases)
 
         bottom_split = QSplitter(Qt.Orientation.Horizontal)
@@ -610,8 +615,13 @@ class _BenchSuitePane(QWidget):
 
     def _refresh_action_buttons(self) -> None:
         can_start = self._cmd_linked and (not self._running)
+        self.btn_start.setVisible(not self._running)
         self.btn_start.setEnabled(can_start)
+        self.btn_abort.setVisible(self._running)
         self.btn_abort.setEnabled(self._running)
+        has_report = bool(self._results or self._log_chunks)
+        self.btn_export.setVisible(has_report and (not self._running))
+        self.btn_export.setEnabled(has_report and (not self._running))
         self.cb_preset.setEnabled(not self._running)
         self.ed_custom.setEnabled(not self._running)
         self.params_frame.setEnabled(not self._running)
@@ -782,6 +792,7 @@ class _BenchSuitePane(QWidget):
         self.tbl_cases.setItem(row, 4, QTableWidgetItem("..."))
         self.tbl_cases.setItem(row, 5, QTableWidgetItem("执行中..."))
         self._apply_row_status_style(row, "RUNNING")
+        self._cases_tbl_adapter.schedule_reflow()
         self.tbl_cases.scrollToItem(self.tbl_cases.item(row, 0))
 
     def _on_case_done(self, res: Any) -> None:
@@ -800,6 +811,7 @@ class _BenchSuitePane(QWidget):
         self.tbl_cases.setItem(row, 4, QTableWidgetItem(f"{res.elapsed_s:.2f} s"))
         self.tbl_cases.setItem(row, 5, QTableWidgetItem(res.detail))
         self._apply_row_status_style(row, res.status)
+        self._cases_tbl_adapter.schedule_reflow()
         self.tbl_cases.scrollToItem(self.tbl_cases.item(row, 0))
         self._update_summary_counts()
 
@@ -903,6 +915,7 @@ class _BenchSuitePane(QWidget):
         self._log_pending.clear()
         self._log_chunks.clear()
         self.txt_log.clear()
+        self._refresh_action_buttons()
 
     def _on_copy_macros(self) -> None:
         txt = self.txt_macros.toPlainText().strip()
@@ -989,6 +1002,9 @@ class BenchWidget(QWidget):
     def apply_identity(self, ident: bc.SysIdentity | None) -> None:
         self.suite_pane.apply_identity(ident)
         self.ident_pane.apply_identity(ident)
+
+    def set_iq_pull_lim_pu(self, iq_pull_lim_pu: float) -> None:
+        self.ident_pane.set_iq_pull_lim_pu(iq_pull_lim_pu)
 
     def apply_capabilities(self, caps: SessionCapabilities) -> None:
         if caps.identity is not None:

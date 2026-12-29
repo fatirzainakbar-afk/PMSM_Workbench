@@ -112,7 +112,7 @@
 | `0x0100` | `RUN_CMD` | U32 | RW | 运行使能（`0=停机`, `1=启动`） |
 | `0x0102` | `FAULT_CLR` | U32 | WO | 写 `1` 清除故障（非故障态拒绝返回 `0x06`） |
 | `0x0104` | `CTRL_MODE` | U32 | RW | 控制模式（`0=IDLE, 1=TORQUE, 2=VELOCITY, 3=POSITION, 4=VOLTAGE, 5=OPEN_VF, 6=LOCK_AXIS`；运行态拒绝返回 `0x06`） |
-| `0x0106` | `TELEM_GROUP` | U32 | RW | 高频遥测组号（`0=关`；`1..6`=VOFA+ JustFloat 4ch；`16..18`=32 B 二进制） |
+| `0x0106` | `TELEM_GROUP` | U32 | RW | 高频遥测组号（`0=关`；`1..5`=SDK 标准 JustFloat 4ch、`8..15`=板级自定义 JustFloat；`16..19`=SDK 标准 32 B 二进制、`32..63`=板级自定义 32 B 二进制） |
 | `0x0108` | `SPD_TARGET` | Q16 | RW | 速度环目标给定（PU） |
 | `0x010A` | `POS_TARGET` | S32 | RW | 位置环目标给定（ticks） |
 | `0x010E`~`0x0114` | `ID/IQ/UD/UQ_SHADOW` | Q16 | RW | 电流/电压矢量影子给定（写入后经 `0x0116=1` 原子生效） |
@@ -166,13 +166,14 @@
 | `26..29` | 4 B | `chan_caps` | `uint32_t` LE：同 `0xFE0A` |
 | `30..31` | 2 B | `crc16` | 对 `byte[0..29]` 计算 CRC16-Modbus，小端存储 |
 
-### 3.2 高速遥测数据流格式（最简推荐 VOFA+ JustFloat）
+### 3.2 高速遥测数据流格式与声明式分区（`0x0106`）
 
-- **VOFA+ JustFloat 4 通道（`0x0106 = 1..6`，`SYS_CHAN_CAPS` 置位 `b1 | b7`）**：
-  每帧固定 **20 字节**：`[float32 ch0 LE] [float32 ch1 LE] [float32 ch2 LE] [float32 ch3 LE] [0x00 0x00 0x80 0x7F]`。
-  - 上位机标准组号通道约定：`1=SPEED (SpdRef, SpdFbk, IqRef, IqFbk)`、`3=CURR (IdRef, IdFbk, IqRef, IqFbk)`、`4=PHASE (Ia, Ib, Ic, Vbus)`、`5=PWM (DutyA, DutyB, DutyC, ElecAngle)`、`6=HALL (ElecAngle, MechAngle, HallSector, SpdFbk)`。
-- **32 字节定点二进制科研帧（可选，`0x0106 = 16..18`，`SYS_CHAN_CAPS` 置位 `b1 | b6`）**：
-  `[0xAA, 0x55, seq(u16 LE), schema_id(u8), flags(u8), payload(24 B LE), crc16_modbus(u16 LE)]`。
+- **全局组号分区约定**（零跨板冲突，上位机无板型硬编码）：
+  - `0`：关闭遥测；
+  - `1..5`：**SDK 标准 VOFA+ JustFloat 4 通道**（`SYS_CHAN_CAPS` 置位 `b1 | b7`，每帧 20 B：`4×float32 LE + 00 00 80 7F`）：`1=SPEED (SpdRef, SpdCorr, SpdObs, Z2)`、`2=ADRC (SpdObs, Z2, IqRef, IqSync)`、`3=CURR (IqRef, IqFbk, IdFbk, UqRef)`、`4=PHASE (Ia, Ib, Ic, ElecAngle)`、`5=PWM (DutyA, DutyB, DutyC, Vbus)`；
+  - `8..15`：**板级自定义 VOFA+ JustFloat 4 通道**（在工程 `od_profile.json` 的 `"telem_groups"."custom"` 中声明字段名、单位与换算）；
+  - `16..19`：**SDK 标准 32 字节定点二进制科研帧**（`SYS_CHAN_CAPS` 置位 `b1 | b6`，`[0xAA, 0x55, seq(u16 LE), schema_id(u8), flags(u8), payload(24 B LE), crc16_modbus(u16 LE)]`，统一 `obs_v2` flags：`b[3:0]=MainState, b[5:4]=ObsMode, b[6]=NewEdge, b[7]=SpdValid`）：`16=BIN_ADRC/BIN_CTRL (12ch)`、`17=BIN_INNER (12ch 内环)`；
+  - `32..63`：**板级/科研自定义 32 字节定点二进制帧**（在 `od_profile.json` 的 `"telem_groups"."custom"` 中声明 24 B 字段表与 `flags_layout: "obs_v2" | "hall_v1"`，并可在 `"roles"` 中指定 `default_scope` / `ctrl` / `inner` 角色映射）。
 
 ---
 

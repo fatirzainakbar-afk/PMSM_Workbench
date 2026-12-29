@@ -106,7 +106,7 @@ REG_IQ_PI_KI       = 0x0306
 REG_ID_PI_KP       = 0x0308
 REG_ID_PI_KI       = 0x030A
 REG_SPD_LSEF_KP    = 0x030C
-REG_SPD_SYNC_MODE  = 0x030E  # V3 (仅 HALL, RAM 在线切: 0=NONE,1=1ST,2=GEN_ZP,3=SECTOR)
+REG_SPD_SYNC_MODE  = 0x030E  # V3 (有感模式 RAM 在线切: 0=NONE,1=1ST,2=GEN_ZP,3=STEP_INT)
 
 # SDK 统一高地址系统自描述区 (0xFE00..0xFE24, RO，紧邻 0xFF00 协议锁，全量 count=38 = 19×U32)
 REG_SYS_BASE           = 0xFE00
@@ -137,6 +137,18 @@ REG_SYS_VBASE_MV       = 0xFE26  # RO U32: 基准相电压峰值 (mV)
 REG_SYS_IBASE_MA       = 0xFE28  # RO U32: 基准相电流峰值 (mA)
 REG_SYS_PWM_SCALE      = 0xFE2A  # RO U32: PWM 硬件刻度 ((PWMDeadtime_ns << 16) | PWMArr_ticks)
 SYS_EXT_REG_COUNT      = 6
+
+# SDK 首因故障冻结黑匣子快照区 (0xFE30..0xFE3E, RO, count=16 = 8×U32)
+REG_SYS_FAULT_BASE     = 0xFE30
+REG_SYS_FAULT_META     = 0xFE30  # RO HEX32: (Align<<24)|(CtrlMode<<16)|(State<<8)|(Valid&1)
+REG_SYS_FAULT_FIRST    = 0xFE32  # RO BITS:  首次触发跳闸的首因 MTR_FAULT_* 位掩码
+REG_SYS_FAULT_SPD_FBK  = 0xFE34  # RO Q16:   跳闸首拍机械转速反馈 (PU)
+REG_SYS_FAULT_SPD_REF  = 0xFE36  # RO Q16:   跳闸首拍速度斜坡参考 (PU)
+REG_SYS_FAULT_IQ_FBK   = 0xFE38  # RO Q16:   跳闸首拍交轴电流反馈 (PU)
+REG_SYS_FAULT_IQ_REF   = 0xFE3A  # RO Q16:   跳闸首拍交轴电流参考 (PU)
+REG_SYS_FAULT_VBUS     = 0xFE3C  # RO Q16:   跳闸首拍直接量测母线电压 (PU)
+REG_SYS_FAULT_AUX      = 0xFE3E  # RO HEX32: ((ElecAngleFbk_ticks << 16) | (uint16_t)Temp_dC)
+SYS_FAULT_REG_COUNT    = 16
 
 REG_OD_EPOCH           = REG_SYS_OD_EPOCH
 REG_NVM_STATE          = REG_SYS_NVM_STATE
@@ -198,7 +210,7 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_RUN_CMD,      "RUN_CMD",      1, "BOOL",    "RW", "运行使能 (0=停, 1=启)"),
     RegMeta(REG_FAULT_CLR,    "FAULT_CLR",    1, "U32",     "WO", "故障复位命令 (写1触发)"),
     RegMeta(REG_CTRL_MODE,    "CTRL_MODE",    1, "MODE",    "RW", "控制模式 (0=IDLE..6=LOCK_AXIS)"),
-    RegMeta(REG_TELEM_GROUP,  "TELEM_GROUP",  1, "TELEM",   "RW", "高频遥测分组 (0=关, 1..6=VOFA+4ch, 16..18=32B二进制)"),
+    RegMeta(REG_TELEM_GROUP,  "TELEM_GROUP",  1, "TELEM",   "RW", "高频遥测分组 (0=关, 1..5=标准JF, 8..15=板级JF, 16..17=标准BIN32, 32..63=板级BIN32)"),
     RegMeta(REG_SPD_TARGET,   "SPD_TARGET",   1, "Q16",     "RW", "速度环目标给定 (PU, [-1, 1])"),
     RegMeta(REG_POS_TARGET,   "POS_TARGET",   1, "S32",     "RW", "位置环目标给定 (Ticks)"),
     RegMeta(REG_POS_MODE,     "POS_MODE",     1, "POSMODE", "RW", "定位模式 (0=ABS, 1=SHORTEST, 2=VIA_BASE)"),
@@ -234,7 +246,7 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_ID_PI_KP,     "ID_PI_KP",     3, "Q16",     "RW", "直轴电流 PI Kp ([0, 500], 步长20)"),
     RegMeta(REG_ID_PI_KI,     "ID_PI_KI",     3, "Q16",     "RW", "直轴电流 PI Ki ([0, 50], 步长5)"),
     RegMeta(REG_SPD_LSEF_KP,  "SPD_LSEF_KP",  3, "Q16",     "RW", "速度环 LSEF Kp ([0, 500], 仅LSEF)"),
-    RegMeta(REG_SPD_SYNC_MODE,"SPD_SYNC_MODE",3, "SYNCMODE","RW", "Hall 观测输入同步核 (0=关,1=一阶,2=广义7/12,3=扇区积分)"),
+    RegMeta(REG_SPD_SYNC_MODE,"SPD_SYNC_MODE",3, "SYNCMODE","RW", "观测输入延迟同步核 (0=关,1=一阶,2=广义7/12,3=离散步精确积分)"),
     # Zone 0xFE: SDK 统一高地址系统自描述区 (0xFE00..0xFE24, RO, count=38)
     RegMeta(REG_SYS_MAGIC,        "SYS_MAGIC",        0xFE, "TAG4",     "RO", "权威协议魔数 (0x504D5333 = 'PMS3')"),
     RegMeta(REG_SYS_PROTO_VER,    "SYS_PROTO_VER",    0xFE, "FWVER",    "RO", "自描述通信协议契约版本号"),
@@ -258,6 +270,14 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_SYS_VBASE_MV,     "SYS_VBASE_MV",     0xFE, "U32",      "RO", "基准相电压峰值 (mV, 可选扩展)"),
     RegMeta(REG_SYS_IBASE_MA,     "SYS_IBASE_MA",     0xFE, "U32",      "RO", "基准相电流峰值 (mA, 可选扩展)"),
     RegMeta(REG_SYS_PWM_SCALE,    "SYS_PWM_SCALE",    0xFE, "HEX32",    "RO", "PWM 硬件刻度 ((Deadtime_ns<<16)|Arr_ticks, 可选扩展)"),
+    RegMeta(REG_SYS_FAULT_META,   "FAULT_SNAP_META",  0xFE, "HEX32",    "RO", "首因故障快照元信息 (Valid/State/Mode/Align)"),
+    RegMeta(REG_SYS_FAULT_FIRST,  "FAULT_SNAP_FIRST", 0xFE, "BITS",     "RO", "首因故障位掩码 (FirstFault)"),
+    RegMeta(REG_SYS_FAULT_SPD_FBK,"FAULT_SNAP_SPD",   0xFE, "Q16",      "RO", "跳闸首拍机械转速反馈 (PU)"),
+    RegMeta(REG_SYS_FAULT_SPD_REF,"FAULT_SNAP_SREF",  0xFE, "Q16",      "RO", "跳闸首拍速度斜坡参考 (PU)"),
+    RegMeta(REG_SYS_FAULT_IQ_FBK, "FAULT_SNAP_IQ",    0xFE, "Q16",      "RO", "跳闸首拍交轴电流反馈 (PU)"),
+    RegMeta(REG_SYS_FAULT_IQ_REF, "FAULT_SNAP_IQREF", 0xFE, "Q16",      "RO", "跳闸首拍交轴电流参考 (PU)"),
+    RegMeta(REG_SYS_FAULT_VBUS,   "FAULT_SNAP_VBUS",  0xFE, "Q16",      "RO", "跳闸首拍直接量测母线电压 (PU)"),
+    RegMeta(REG_SYS_FAULT_AUX,    "FAULT_SNAP_AUX",   0xFE, "HEX32",    "RO", "跳闸首拍辅助现场 ((ElecTicks<<16)|Temp_dC)"),
 )
 
 REG_BY_ADDR: dict[int, RegMeta] = {r.addr: r for r in OD_REGS}
@@ -304,17 +324,15 @@ TELEM_GROUP_NAMES: dict[int, str] = {
     3: "JF:CURR",
     4: "JF:PHASE",
     5: "JF:PWM",
-    6: "JF:HALL",
-    16: "BIN:ADRC_12CH",
-    17: "BIN:HALL_GEO",
-    18: "BIN:FOC_INNER",
+    16: "BIN:STD_CTRL",
+    17: "BIN:STD_INNER",
 }
 
 SPD_SYNC_MODE_NAMES: dict[int, str] = {
     0: "NONE",
     1: "FIRST_ORD",
     2: "GEN_ZP(7/12)",
-    3: "SECTOR_INT",
+    3: "STEP_INT",
 }
 
 STOP_MODE_NAMES: dict[int, str] = {
@@ -515,6 +533,64 @@ def decode_bitmask(val32: int, bit_names: dict[int, str]) -> str:
 
 def decode_fault_bits(val32: int) -> str:
     return decode_bitmask(val32, FAULT_BIT_NAMES)
+
+
+@dataclass(frozen=True)
+class FaultSnapshot:
+    """SDK 统一首因故障冻结快照 (`0xFE30..0xFE3E`, 8 × U32 = 16 regs)。"""
+    valid: bool
+    state: int
+    ctrl_mode: int
+    align_status: int
+    first_fault: int
+    spd_fbk_pu: float
+    spd_ref_pu: float
+    iq_fbk_pu: float
+    iq_ref_pu: float
+    vbus_pu: float
+    temp_c: float
+    elec_ticks: int
+
+
+def decode_fault_snapshot(regs: list[int]) -> FaultSnapshot | None:
+    """将 0xFE30 起连续 16 个 16-bit 寄存器解码为 FaultSnapshot。"""
+    if len(regs) < SYS_FAULT_REG_COUNT:
+        return None
+    u = [regs_to_u32(regs[2 * k], regs[2 * k + 1]) for k in range(8)]
+    meta = u[0]
+    aux = u[7]
+    temp_raw = aux & 0xFFFF
+    temp_s16 = temp_raw - 0x10000 if temp_raw >= 0x8000 else temp_raw
+    return FaultSnapshot(
+        valid=bool(meta & 0x01),
+        state=(meta >> 8) & 0xFF,
+        ctrl_mode=(meta >> 16) & 0xFF,
+        align_status=(meta >> 24) & 0xFF,
+        first_fault=u[1],
+        spd_fbk_pu=u32_to_s32(u[2]) / 65536.0,
+        spd_ref_pu=u32_to_s32(u[3]) / 65536.0,
+        iq_fbk_pu=u32_to_s32(u[4]) / 65536.0,
+        iq_ref_pu=u32_to_s32(u[5]) / 65536.0,
+        vbus_pu=u32_to_s32(u[6]) / 65536.0,
+        temp_c=temp_s16 / 10.0,
+        elec_ticks=(aux >> 16) & 0xFFFF,
+    )
+
+
+def format_fault_snapshot(snap: FaultSnapshot) -> str:
+    """将首因故障黑匣子快照格式化为紧凑可读摘要。"""
+    if not snap.valid:
+        return "无有效首因故障快照"
+    st_name = MAIN_STATE_NAMES.get(snap.state, str(snap.state))
+    md_name = CTRL_MODE_NAMES.get(snap.ctrl_mode, str(snap.ctrl_mode))
+    return (
+        f"首因: {decode_fault_bits(snap.first_fault)} | "
+        f"跳闸态: {st_name}/{md_name} (align={snap.align_status}) | "
+        f"Spd={snap.spd_fbk_pu:+.4f}/{snap.spd_ref_pu:+.4f} PU, "
+        f"Iq={snap.iq_fbk_pu:+.4f}/{snap.iq_ref_pu:+.4f} PU, "
+        f"Vbus={snap.vbus_pu:.3f} PU, Temp={snap.temp_c:.1f}°C, "
+        f"θe={snap.elec_ticks * 360.0 / 65536.0:.1f}°"
+    )
 
 
 def pack_hall_seq(seq: tuple[int, ...] | list[int]) -> int:

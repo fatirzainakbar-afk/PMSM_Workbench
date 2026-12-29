@@ -133,12 +133,18 @@ class BenchStaticCasesMixin:
             expect_exc("读未映射 0x0400", ok, exc, 0x02)
         ok, _, exc, _ = self.mb.read_u32(0xFDFE)
         expect_exc("读未映射 0xFDFE", ok, exc, 0x02)
-        ok, _, exc, _ = self.mb.read_u32(mt.REG_POS_MODE)
-        expect_exc("读已移除 0x010C", ok, exc, 0x02)
-        ok, _, exc, _ = self.mb.read_u32(mt.REG_POS_BASE)
-        expect_exc("读已移除 0x0214", ok, exc, 0x02)
-        ok, _, exc, _ = self.mb.read_u32(0x021C)
-        expect_exc("读未映射 0x021C", ok, exc, 0x02)
+        if mt.REG_POS_MODE not in self.od_entries:
+            ok, _, exc, _ = self.mb.read_u32(mt.REG_POS_MODE)
+            expect_exc("读已移除 0x010C", ok, exc, 0x02)
+        if mt.REG_POS_BASE not in self.od_entries:
+            ok, _, exc, _ = self.mb.read_u32(mt.REG_POS_BASE)
+            expect_exc("读已移除 0x0214", ok, exc, 0x02)
+        if 0x021C not in self.od_entries:
+            ok, _, exc, _ = self.mb.read_u32(0x021C)
+            expect_exc("读未映射 0x021C", ok, exc, 0x02)
+        elif 0x02FC not in self.od_entries:
+            ok, _, exc, _ = self.mb.read_u32(0x02FC)
+            expect_exc("读未映射 0x02FC", ok, exc, 0x02)
 
         # 数值越界 / 非法枚举 -> 0x03 (ILLEGAL DATA VALUE)
         ok, exc, _ = self.mb.write_u32(mt.REG_LD_PU, 11 * 65536)
