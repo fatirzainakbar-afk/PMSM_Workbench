@@ -11,6 +11,7 @@ PMSM SDK V3 — 统一上位机工具箱入口（分级菜单 + CLI 子命令直
   - probe     三通道只读身份探测与 UID32 自动配对诊断（CMD 0xFE00 / DATA 0xFE / LOG ASCII）
   - sim       离线虚拟三通道固件仿真器（POSIX PTY，免硬件验收 full/release/minimal/legacy 画像）
   - self-test 零串口纯 Python 电流极性与霍尔代数、遥测协议离线自检
+  - gui-verify 无头 PySide6 桌面 UI 功能地图自动实证验收（offscreen + VirtualPMSMBoard）
 
 交互分级菜单:
   .venv/bin/python PMSM_Workbench/app/pmsm_cli.py
@@ -56,6 +57,7 @@ _USAGE = """用法:
   pmsm_cli.py sim [args...]         启动离线虚拟三通道固件仿真器 (支持 --profile full|release|minimal|legacy --gui)
   pmsm_cli.py od-check <json>       校验外部 od_profile.json，可选核对 app_dict.h 并生成 app_od_schema.h (别名: od)
   pmsm_cli.py self-test             零串口离线算法、遥测二进制协议与外部 OD 校验自检
+  pmsm_cli.py gui-verify [args...]  无头桌面 UI 功能地图自动实证验收 (offscreen + 虚拟板卡, 别名: verify-ui)
 
 查看各子命令完整参数:
   pmsm_cli.py <console|diag|bench|telem|probe|od-check> --help"""
@@ -130,7 +132,7 @@ def _run_probe(rest: list[str]) -> int:
                     f"      版本 : App={ident.fw_ver_str}, Core={ident.core_ver_str}, Proto={ident.proto_ver_str}"
                 )
                 print(
-                    f"      规格 : FOC={ident.foc_freq_hz}Hz, pp={ident.pole_pairs}, "
+                    f"      规格 : FOC={ident.foc_freq_hz}Hz (Outer={ident.outer_freq_hz}Hz), pp={ident.pole_pairs}, "
                     f"SpdBase={ident.spd_base_rpm}rpm, Window=[{ident.spd_min_pu:.2f},{ident.spd_max_pu:.2f}]PU"
                 )
                 print(f"      通道 : {mc.format_chan_caps(ident.chan_caps)}")
@@ -138,12 +140,21 @@ def _run_probe(rest: list[str]) -> int:
                     f"      OD契约: 0xFE22 Hash={ident.od_schema_hash_hex} "
                     f"(Epoch={ident.od_epoch}, NVM={mc.format_nvm_state(ident.nvm_state)})"
                 )
+                if ident.has_ext_manifest:
+                    print(
+                        f"      扩展包: EXT_ID={ident.effective_ext_id} "
+                        f"(EXT_CAPS={mc.format_ext_caps(ident.ext_cap_mask)})"
+                    )
                 prof: op.OdProfile | None = None
                 try:
                     if args.profile:
                         prof = op.load_od_profile(args.profile)
                     else:
-                        prof = op.auto_discover_profile(ident.board_tag_str, ident.od_schema_hash)
+                        prof = op.auto_discover_profile(
+                            ident.board_tag_str,
+                            ident.od_schema_hash,
+                            ext_profile_id=ident.ext_profile_id_str,
+                        )
                 except op.OdProfileError as e:
                     print(f"      ✖ 描述文件校验失败: {e}")
                 if prof is not None:
@@ -187,22 +198,28 @@ def _run_od_check(rest: list[str]) -> int:
 
     parser = argparse.ArgumentParser(
         prog="pmsm_cli.py od-check",
-        description="校验外部 od_profile.json 规则、核对 app_dict.h 地址并生成 Config/app_od_schema.h",
+        description="校验声明式扩展包 (manifest.json + od_profile.json + telem_groups.json)，核对 app_dict.h 并生成 app_od_schema.h",
     )
-    parser.add_argument("json_path", help="外部业务字典描述文件路径 (如 Config/od_profile.json)")
+    parser.add_argument("json_path", help="扩展包目录、manifest.json 或 od_profile.json 路径")
     parser.add_argument("--header", type=str, default=None, help="可选：核对固件 App/app_dict.h 中的 APP_DICT_REG_* 地址定义")
     parser.add_argument("--emit-schema", type=str, default=None, help="可选：自动生成 Config/app_od_schema.h (导出 APP_OD_SCHEMA_HASH)")
     args = parser.parse_args(rest)
 
     try:
-        prof = op.load_od_profile(args.json_path)
+        prof, manifest = op.load_extension_pack(args.json_path)
     except op.OdProfileError as e:
         print(f"✖ 校验失败: {e}")
         return 2
 
+    ext_note = ""
+    if manifest is not None:
+        ext_note += f" | ExtID={manifest.ext_profile_id}"
+    if prof.telem_groups_path is not None:
+        ext_note += f" | TelemCustom={len(prof.telem_custom_defs)}"
+
     print(
         f"✓ 校验通过: {prof.board_tag} ({prof.board_name}) | fw={prof.fw_ver} | "
-        f"域={len(prof.zones)} | 对象={len(prof.objects)} | Hash=0x{prof.schema_hash:08X}"
+        f"域={len(prof.zones)} | 对象={len(prof.objects)} | Hash=0x{prof.schema_hash:08X}{ext_note}"
     )
     if args.header:
         issues = op.check_profile_against_dict_h(prof, args.header)
@@ -351,6 +368,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_od_check(rest)
     if cmd in ("self-test", "selftest"):
         return _run_all_self_tests()
+    if cmd in ("gui-verify", "verify-ui", "ui-test"):
+        import _gui_verify as gv
+
+        return gv.main(rest)
 
     print(f"未知子命令: '{args[0]}'\n")
     print(_USAGE)

@@ -67,7 +67,6 @@ REG_CTRL_MODE    = 0x0104
 REG_TELEM_GROUP  = 0x0106
 REG_SPD_TARGET   = 0x0108
 REG_POS_TARGET   = 0x010A
-REG_POS_MODE     = 0x010C
 REG_ID_SHADOW    = 0x010E
 REG_IQ_SHADOW    = 0x0110
 REG_UD_SHADOW    = 0x0112
@@ -82,7 +81,7 @@ SYSCMD_NVM_SAVE       = 0xA55A0001
 SYSCMD_SOFT_RESET     = 0xA55A0002
 SYSCMD_ABS_MTP_PREFIX = 0xA55B0000
 
-# 域 2: 电机物理、限幅与传感器在线标定区 (V2: 0x0200..0x0214; V3: ..0x021A, RW)
+# 域 2: 电机物理、限幅与传感器在线标定区 (0x0200..0x021A, RW)
 REG_LD_PU           = 0x0200
 REG_LQ_PU           = 0x0202
 REG_FLUX_PU         = 0x0204
@@ -93,7 +92,6 @@ REG_SPD_DEC_STEP    = 0x020C
 REG_IQ_PULL_LIM     = 0x020E
 REG_IQ_REGEN_LIM    = 0x0210
 REG_ZERO_SPD_THD    = 0x0212
-REG_POS_BASE        = 0x0214
 REG_SENSOR_OFFSET   = 0x0216  # V3 (仅 ABS 可写存盘)
 REG_SENSOR_INVERT   = 0x0218  # V3 (仅 ABZ/ABS，RAM 在线标定，不存 NVM)
 REG_HALL_CW_SEQ     = 0x021A  # V3 (仅 HALL，RAM 在线标定，不存 NVM)
@@ -131,12 +129,17 @@ REG_SYS_OD_SCHEMA_HASH = 0xFE22  # RO HEX32: 外部 od_profile.json FNV-1a 32 �
 REG_SYS_CORE_VER       = 0xFE24  # RO U32: 电机控制内核版本号 (MTR_Core_GetVersion)
 SYS_REG_COUNT          = 38
 
-# SDK 可选物理基准与 PWM 刻度扩展区 (0xFE26..0xFE2A, RO, count=6 = 3×U32)
+# SDK 可选物理基准、PWM 刻度与扩展包自描述区 (0xFE26..0xFE2E, RO)
+#   - 早期固件仅实现 0xFE26..0xFE2A (count=6 = 3×U32)
+#   - 新版扩展自描述固件实现 0xFE26..0xFE2E (count=10 = 5×U32)，含 EXT_PROFILE_ID / EXT_CAP_MASK
 REG_SYS_EXT_BASE       = 0xFE26
 REG_SYS_VBASE_MV       = 0xFE26  # RO U32: 基准相电压峰值 (mV)
 REG_SYS_IBASE_MA       = 0xFE28  # RO U32: 基准相电流峰值 (mA)
 REG_SYS_PWM_SCALE      = 0xFE2A  # RO U32: PWM 硬件刻度 ((PWMDeadtime_ns << 16) | PWMArr_ticks)
-SYS_EXT_REG_COUNT      = 6
+REG_SYS_EXT_PROFILE_ID = 0xFE2C  # RO TAG4: 声明式扩展包身份 4 字节 ASCII (0=未宣告，回退 BOARD_TAG)
+REG_SYS_EXT_CAP_MASK   = 0xFE2E  # RO HEX32: 声明式扩展包能力位掩码 (EXT_CAP_*)
+SYS_EXT_REG_COUNT_V1   = 6
+SYS_EXT_REG_COUNT      = 10
 
 # SDK 首因故障冻结黑匣子快照区 (0xFE30..0xFE3E, RO, count=16 = 8×U32)
 REG_SYS_FAULT_BASE     = 0xFE30
@@ -149,6 +152,9 @@ REG_SYS_FAULT_IQ_REF   = 0xFE3A  # RO Q16:   跳闸首拍交轴电流参考 (PU)
 REG_SYS_FAULT_VBUS     = 0xFE3C  # RO Q16:   跳闸首拍直接量测母线电压 (PU)
 REG_SYS_FAULT_AUX      = 0xFE3E  # RO HEX32: ((ElecAngleFbk_ticks << 16) | (uint16_t)Temp_dC)
 SYS_FAULT_REG_COUNT    = 16
+
+# SDK 可选控制环拓扑扩展自描述区 (0xFE40, RO)
+REG_SYS_OUTER_FREQ_HZ  = 0xFE40  # RO U32: 外环执行频率 (Hz；未实现或返回 0 时回退 REG_SYS_FOC_FREQ_HZ)
 
 REG_OD_EPOCH           = REG_SYS_OD_EPOCH
 REG_NVM_STATE          = REG_SYS_NVM_STATE
@@ -177,13 +183,28 @@ CHAN_CAP_BIT_NAMES: dict[int, str] = {
     7: "TELEM_JF4",
 }
 
+# 声明式上位机扩展能力位掩码 (KIT_OD_EXT_CAP_*, 0xFE2E)
+EXT_CAP_OD_PROFILE   = 1 << 0
+EXT_CAP_TELEM_GROUPS = 1 << 1
+EXT_CAP_EXPERIMENTS  = 1 << 2
+EXT_CAP_CALIBRATION  = 1 << 3
+EXT_CAP_DIAG_VIEW    = 1 << 4
+
+EXT_CAP_BIT_NAMES: dict[int, str] = {
+    0: "OD_PROFILE",
+    1: "TELEM_GROUPS",
+    2: "EXPERIMENTS",
+    3: "CALIBRATION",
+    4: "DIAG_VIEW",
+}
+
 
 @dataclass(frozen=True)
 class RegMeta:
     addr: int
     name: str
     zone: int
-    dtype: str   # "BITS" | "STATE" | "Q16" | "ANGLE" | "BOOL" | "U32" | "S32" | "MODE" | "TELEM" | "POSMODE"
+    dtype: str   # "BITS" | "STATE" | "Q16" | "ANGLE" | "BOOL" | "U32" | "S32" | "MODE" | "TELEM"
     access: str  # "RO" | "RW" | "WO"
     desc: str
 
@@ -191,7 +212,7 @@ class RegMeta:
 OD_REGS: tuple[RegMeta, ...] = (
     # Zone 0: 遥测与状态 (RO)
     RegMeta(REG_FAULT_CODE,   "FAULT_CODE",   0, "BITS",    "RO", "故障码位掩码 (0=无故障)"),
-    RegMeta(REG_MAIN_STATE,   "MAIN_STATE",   0, "STATE",   "RO", "主状态机 (0=INIT..7=FAULT)"),
+    RegMeta(REG_MAIN_STATE,   "MAIN_STATE",   0, "STATE",   "RO", "主状态机 (0=INIT..7=FAULT, 8=ALIGN)"),
     RegMeta(REG_SPD_OBS,      "SPD_OBS",      0, "Q16",     "RO", "观测机械转速 (PU)"),
     RegMeta(REG_IQ_FBK,       "IQ_FBK",       0, "Q16",     "RO", "交轴电流反馈 Iq (PU)"),
     RegMeta(REG_ID_FBK,       "ID_FBK",       0, "Q16",     "RO", "直轴电流反馈 Id (PU)"),
@@ -213,7 +234,6 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_TELEM_GROUP,  "TELEM_GROUP",  1, "TELEM",   "RW", "高频遥测分组 (0=关, 1..5=标准JF, 8..15=板级JF, 16..17=标准BIN32, 32..63=板级BIN32)"),
     RegMeta(REG_SPD_TARGET,   "SPD_TARGET",   1, "Q16",     "RW", "速度环目标给定 (PU, [-1, 1])"),
     RegMeta(REG_POS_TARGET,   "POS_TARGET",   1, "S32",     "RW", "位置环目标给定 (Ticks)"),
-    RegMeta(REG_POS_MODE,     "POS_MODE",     1, "POSMODE", "RW", "定位模式 (0=ABS, 1=SHORTEST, 2=VIA_BASE)"),
     RegMeta(REG_ID_SHADOW,    "ID_SHADOW",    1, "Q16",     "RW", "直轴电流影子给定 (PU, [-1, 1])"),
     RegMeta(REG_IQ_SHADOW,    "IQ_SHADOW",    1, "Q16",     "RW", "交轴电流影子给定 (PU, [-1, 1])"),
     RegMeta(REG_UD_SHADOW,    "UD_SHADOW",    1, "Q16",     "RW", "直轴电压影子给定 (PU, [-1, 1])"),
@@ -234,7 +254,6 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_IQ_PULL_LIM,  "IQ_PULL_LIM",  2, "Q16",     "RW", "牵引最大电流限幅 (PU)"),
     RegMeta(REG_IQ_REGEN_LIM, "IQ_REGEN_LIM", 2, "Q16",     "RW", "回馈最大电流限幅 (PU)"),
     RegMeta(REG_ZERO_SPD_THD, "ZERO_SPD_THD", 2, "Q16",     "RW", "零速死区判定阈值 (PU)"),
-    RegMeta(REG_POS_BASE,        "POS_BASE",        2, "S32",     "RW", "位置环基准锚定角 (Ticks, V2)"),
     RegMeta(REG_SENSOR_OFFSET,   "SENSOR_OFFSET",   2, "ANGLE",   "RW", "ABS 电角度零偏 (0..65535 Ticks; 仅 ABS 可写存盘, V3)"),
     RegMeta(REG_SENSOR_INVERT,   "SENSOR_INVERT",   2, "BOOL",    "RW", "ABZ/ABS 方向取反 (0/1; 仅 ABZ/ABS, RAM 在线标定, 不存 NVM)"),
     RegMeta(REG_HALL_CW_SEQ,     "HALL_CW_SEQ",     2, "HALLSEQ", "RW", "Hall 6 扇区正转表 (0x00s0s1s2s3s4s5; 仅 HALL, RAM 标定, 不存 NVM)"),
@@ -270,6 +289,8 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_SYS_VBASE_MV,     "SYS_VBASE_MV",     0xFE, "U32",      "RO", "基准相电压峰值 (mV, 可选扩展)"),
     RegMeta(REG_SYS_IBASE_MA,     "SYS_IBASE_MA",     0xFE, "U32",      "RO", "基准相电流峰值 (mA, 可选扩展)"),
     RegMeta(REG_SYS_PWM_SCALE,    "SYS_PWM_SCALE",    0xFE, "HEX32",    "RO", "PWM 硬件刻度 ((Deadtime_ns<<16)|Arr_ticks, 可选扩展)"),
+    RegMeta(REG_SYS_EXT_PROFILE_ID, "SYS_EXT_PROFILE_ID", 0xFE, "TAG4", "RO", "声明式扩展包四字节身份标识 (0=回退 BOARD_TAG)"),
+    RegMeta(REG_SYS_EXT_CAP_MASK, "SYS_EXT_CAP_MASK", 0xFE, "EXTCAPS",  "RO", "声明式扩展包能力位掩码 (EXT_CAP_*)"),
     RegMeta(REG_SYS_FAULT_META,   "FAULT_SNAP_META",  0xFE, "HEX32",    "RO", "首因故障快照元信息 (Valid/State/Mode/Align)"),
     RegMeta(REG_SYS_FAULT_FIRST,  "FAULT_SNAP_FIRST", 0xFE, "BITS",     "RO", "首因故障位掩码 (FirstFault)"),
     RegMeta(REG_SYS_FAULT_SPD_FBK,"FAULT_SNAP_SPD",   0xFE, "Q16",      "RO", "跳闸首拍机械转速反馈 (PU)"),
@@ -278,6 +299,7 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_SYS_FAULT_IQ_REF, "FAULT_SNAP_IQREF", 0xFE, "Q16",      "RO", "跳闸首拍交轴电流参考 (PU)"),
     RegMeta(REG_SYS_FAULT_VBUS,   "FAULT_SNAP_VBUS",  0xFE, "Q16",      "RO", "跳闸首拍直接量测母线电压 (PU)"),
     RegMeta(REG_SYS_FAULT_AUX,    "FAULT_SNAP_AUX",   0xFE, "HEX32",    "RO", "跳闸首拍辅助现场 ((ElecTicks<<16)|Temp_dC)"),
+    RegMeta(REG_SYS_OUTER_FREQ_HZ,"SYS_OUTER_FREQ_HZ",0xFE, "U32",      "RO", "外环执行频率 (Hz, 未实现时回退 SYS_FOC_FREQ_HZ)"),
 )
 
 REG_BY_ADDR: dict[int, RegMeta] = {r.addr: r for r in OD_REGS}
@@ -303,18 +325,6 @@ CTRL_MODE_ALIASES: dict[str, int] = {
     "volt": 4, "voltage": 4,
     "vf": 5, "openvf": 5, "open_vf": 5,
     "lock": 6, "lock_axis": 6,
-}
-
-POS_MODE_NAMES: dict[int, str] = {
-    0: "ABSOLUTE",
-    1: "SHORTEST",
-    2: "VIA_BASE",
-}
-
-POS_MODE_ALIASES: dict[str, int] = {
-    "abs": 0, "absolute": 0,
-    "short": 1, "shortest": 1,
-    "base": 2, "via_base": 2,
 }
 
 TELEM_GROUP_NAMES: dict[int, str] = {
@@ -629,6 +639,10 @@ def format_chan_caps(mask: int) -> str:
     return decode_bitmask(mask, CHAN_CAP_BIT_NAMES)
 
 
+def format_ext_caps(mask: int) -> str:
+    return decode_bitmask(mask, EXT_CAP_BIT_NAMES)
+
+
 def format_od_value(addr: int, val32: int) -> str:
     """根据寄存器元数据表将 32 位值格式化为可读字符串"""
     meta = REG_BY_ADDR.get(addr)
@@ -651,8 +665,6 @@ def format_od_value(addr: int, val32: int) -> str:
         return f"{val32} ({MAIN_STATE_NAMES.get(val32, 'UNKNOWN')})"
     if dtype == "MODE":
         return f"{val32} ({CTRL_MODE_NAMES.get(val32, 'UNKNOWN')})"
-    if dtype == "POSMODE":
-        return f"{val32} ({POS_MODE_NAMES.get(val32, 'UNKNOWN')})"
     if dtype == "STOPMODE":
         return f"{val32} ({STOP_MODE_NAMES.get(val32, 'UNKNOWN')})"
     if dtype == "TELEM":
@@ -663,6 +675,8 @@ def format_od_value(addr: int, val32: int) -> str:
         return format_sensor_cap_mask(val32)
     if dtype == "CHANCAPS":
         return format_chan_caps(val32)
+    if dtype == "EXTCAPS":
+        return format_ext_caps(val32)
     if dtype == "HEX32":
         return f"0x{val32 & 0xFFFFFFFF:08X}"
     if dtype == "HALLSEQ":

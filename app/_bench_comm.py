@@ -167,6 +167,47 @@ class SysIdentity:
     ibase_ma: int = 0
     pwm_arr_ticks: int = 0
     pwm_deadtime_ns: int = 0
+    ext_profile_id: int = 0
+    ext_cap_mask: int = 0
+    outer_freq_hz: int = 0
+
+    def __post_init__(self) -> None:
+        if self.outer_freq_hz <= 0:
+            self.outer_freq_hz = self.foc_freq_hz
+
+    @property
+    def ext_profile_id_str(self) -> str:
+        if self.ext_profile_id == 0:
+            return ""
+        return mt.decode_board_tag(self.ext_profile_id)
+
+    @property
+    def effective_ext_id(self) -> str:
+        return self.ext_profile_id_str or self.board_tag_str
+
+    @property
+    def has_ext_manifest(self) -> bool:
+        return bool(self.ext_profile_id != 0 or self.ext_cap_mask != 0)
+
+    @property
+    def has_ext_od_profile(self) -> bool:
+        return bool(self.ext_cap_mask & mt.EXT_CAP_OD_PROFILE)
+
+    @property
+    def has_ext_telem_groups(self) -> bool:
+        return bool(self.ext_cap_mask & mt.EXT_CAP_TELEM_GROUPS)
+
+    @property
+    def has_ext_experiments(self) -> bool:
+        return bool(self.ext_cap_mask & mt.EXT_CAP_EXPERIMENTS)
+
+    @property
+    def has_ext_calibration(self) -> bool:
+        return bool(self.ext_cap_mask & mt.EXT_CAP_CALIBRATION)
+
+    @property
+    def has_ext_diag_view(self) -> bool:
+        return bool(self.ext_cap_mask & mt.EXT_CAP_DIAG_VIEW)
 
     @property
     def has_base_scale(self) -> bool:
@@ -1065,6 +1106,8 @@ class ModbusDriver:
         ibase_ma = 0
         pwm_arr_ticks = 0
         pwm_deadtime_ns = 0
+        ext_profile_id = 0
+        ext_cap_mask = 0
         ok_ext, ext_regs, _, _ = self.read_regs(
             mt.REG_SYS_EXT_BASE,
             mt.SYS_EXT_REG_COUNT,
@@ -1077,6 +1120,35 @@ class ModbusDriver:
             pwm_scale = mt.regs_to_u32(ext_regs[4], ext_regs[5])
             pwm_arr_ticks = pwm_scale & 0xFFFF
             pwm_deadtime_ns = (pwm_scale >> 16) & 0xFFFF
+            ext_profile_id = mt.regs_to_u32(ext_regs[6], ext_regs[7])
+            ext_cap_mask = mt.regs_to_u32(ext_regs[8], ext_regs[9])
+        else:
+            # 向后兼容回退：早期固件仅开放 0xFE26..0xFE2B (count=6)，不含 0xFE2C/0xFE2E
+            ok_ext_v1, ext_regs_v1, _, _ = self.read_regs(
+                mt.REG_SYS_EXT_BASE,
+                mt.SYS_EXT_REG_COUNT_V1,
+                retries=0,
+                probe_alive=False,
+            )
+            if ok_ext_v1 and ext_regs_v1 is not None and len(ext_regs_v1) >= mt.SYS_EXT_REG_COUNT_V1:
+                vbase_mv = mt.regs_to_u32(ext_regs_v1[0], ext_regs_v1[1])
+                ibase_ma = mt.regs_to_u32(ext_regs_v1[2], ext_regs_v1[3])
+                pwm_scale = mt.regs_to_u32(ext_regs_v1[4], ext_regs_v1[5])
+                pwm_arr_ticks = pwm_scale & 0xFFFF
+                pwm_deadtime_ns = (pwm_scale >> 16) & 0xFFFF
+
+        foc_freq_hz = u32(9)
+        outer_freq_hz = foc_freq_hz
+        ok_outer, outer_regs, _, _ = self.read_regs(
+            mt.REG_SYS_OUTER_FREQ_HZ,
+            2,
+            retries=0,
+            probe_alive=False,
+        )
+        if ok_outer and outer_regs is not None and len(outer_regs) >= 2:
+            raw_outer_hz = mt.regs_to_u32(outer_regs[0], outer_regs[1])
+            if raw_outer_hz > 0:
+                outer_freq_hz = raw_outer_hz
 
         ident = SysIdentity(
             magic=magic,
@@ -1088,7 +1160,7 @@ class ModbusDriver:
             caps=u32(6),
             sensor_type=u32(7),
             sensor_mask=u32(8),
-            foc_freq_hz=u32(9),
+            foc_freq_hz=foc_freq_hz,
             pole_pairs=u32(10),
             spd_base_rpm=u32(11),
             spd_min_pu=mt.u32_to_s32(u32(12)) / 65536.0,
@@ -1102,6 +1174,9 @@ class ModbusDriver:
             ibase_ma=ibase_ma,
             pwm_arr_ticks=pwm_arr_ticks,
             pwm_deadtime_ns=pwm_deadtime_ns,
+            ext_profile_id=ext_profile_id,
+            ext_cap_mask=ext_cap_mask,
+            outer_freq_hz=outer_freq_hz,
         )
         return True, ident, ""
 

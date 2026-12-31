@@ -14,8 +14,9 @@ PMSM SDK V3 — 高频遥测统一协议编解码层 (JustFloat 4ch + 32 B 定�
       Byte[0..1]   : 0xAA 0x55
       Byte[2..3]   : uint16_t seq       (FOC ISR 递增拍号，支持精确时基与丢帧定位)
       Byte[4]      : uint8_t  schema_id (`16..19` SDK 标准, `32..63` 板级自定义)
-      Byte[5]      : uint8_t  flags     (`obs_v2`: b0..3 MainState | b4..5 ObsMode | b6 NewEdge | b7 SpdValid;
-                                         `hall_v1`: b0..2 MainState | b3..5 HallRaw | b6 NewEdge | b7 SpdValid)
+      Byte[5]      : uint8_t  flags     (`obs_v2`:  b0..3 MainState(0..8) | b4..5 ObsMode | b6 NewEdge | b7 SpdValid;
+                                         `hall_v2`: b0..3 MainState(0..8) | b4..6 HallRaw(0..7) | b7 NewEdge;
+                                         `hall_v1`: 旧版兼容 b0..2 MainState | b3..5 HallRaw | b6 NewEdge | b7 SpdValid)
       Byte[6..29]  : 24 B 小端定点载荷
       Byte[30..31] : uint16_t crc16     (CRC16-Modbus, poly=0xA001, init=0xFFFF)
 """
@@ -191,7 +192,8 @@ ALL_STD_TELEM_IDS: frozenset[int] = STD_JF_IDS | STD_BIN_IDS
 
 VALID_FIELD_CTYPES: frozenset[str] = frozenset(("i16", "u16", "u32", "i32", "u8", "i8", "f32"))
 VALID_FIELD_KINDS: frozenset[str] = frozenset(("q16", "q15", "q14", "angle_deg", "step_q8_ms", "raw"))
-VALID_FLAGS_LAYOUTS: frozenset[str] = frozenset(("obs_v2", "hall_v1"))
+HALL_FLAGS_LAYOUTS: frozenset[str] = frozenset(("hall_v2", "hall_v1"))
+VALID_FLAGS_LAYOUTS: frozenset[str] = frozenset(("obs_v2", "hall_v2", "hall_v1"))
 
 _CTYPE_TO_STRUCT: dict[str, str] = {
     "i16": "h",
@@ -263,7 +265,7 @@ class TelemSchema:
     spd_field: str | None = None     # field name for overspeed guard
     iq_field: str | None = None      # field name for overcurrent guard
     live_fields: tuple[str, str] = ("", "")  # 2 fields printed on status line
-    flags_layout: str = "obs_v2"     # "obs_v2" (b0..3=State,b4..5=ObsMode) | "hall_v1" (b0..2=State,b3..5=HallRaw)
+    flags_layout: str = "obs_v2"     # "obs_v2" (b0..3=State,b4..5=ObsMode,b6=Edge,b7=Valid) | "hall_v2" (b0..3=State,b4..6=HallRaw,b7=Edge)
     label: str = ""                  # UI 下拉框展示名（为空时自动回退为 "<id>: <CODE>"）
 
     @property
@@ -767,7 +769,7 @@ def decode_bin32_buffer(
             "foc_tick": np.empty(0, dtype=np.int64),
             "t_foc_s": np.empty(0, dtype=np.float64),
             "main_state": np.empty(0, dtype=np.uint8),
-            "hall_raw" if schema.flags_layout == "hall_v1" else "obs_mode": np.empty(0, dtype=np.uint8),
+            "hall_raw" if schema.flags_layout in HALL_FLAGS_LAYOUTS else "obs_mode": np.empty(0, dtype=np.uint8),
             "new_edge": np.empty(0, dtype=np.uint8),
             "spd_valid": np.empty(0, dtype=np.uint8),
         }
@@ -780,8 +782,24 @@ def decode_bin32_buffer(
     foc_tick = unwrap_seq_ticks(seqs)
     t_foc_s = foc_tick.astype(np.float64) / float(fs_foc_hz)
     flags = arr["flags"]
-    if schema.flags_layout == "hall_v1":
+    if schema.flags_layout == "hall_v2":
+        hall_raw_arr = ((flags >> 4) & 0x07).astype(np.uint8)
+        field_names = arr.dtype.names or ()
+        if "step_period" in field_names:
+            spd_valid_arr = ((arr["step_period"] > 0) & (hall_raw_arr >= 1) & (hall_raw_arr <= 6)).astype(np.uint8)
+        else:
+            spd_valid_arr = ((hall_raw_arr >= 1) & (hall_raw_arr <= 6)).astype(np.uint8)
         cols: dict[str, np.ndarray] = {
+            "seq": seqs,
+            "foc_tick": foc_tick,
+            "t_foc_s": t_foc_s,
+            "main_state": (flags & 0x0F).astype(np.uint8),
+            "hall_raw": hall_raw_arr,
+            "new_edge": ((flags >> 7) & 0x01).astype(np.uint8),
+            "spd_valid": spd_valid_arr,
+        }
+    elif schema.flags_layout == "hall_v1":
+        cols = {
             "seq": seqs,
             "foc_tick": foc_tick,
             "t_foc_s": t_foc_s,
@@ -1203,12 +1221,12 @@ def self_test() -> str:
     assert int(cols17["pwm_c_ticks"][0]) == 2400
     assert int(cols17["obs_mode"][0]) == 1
 
-    # 4. Verify declarative custom schemas: Group 32 (hall_v1) & Group 33 (obs_v2) & Group 8 (JustFloat)
+    # 4. Verify declarative custom schemas: Group 32 (hall_v2 4-bit MainState=8 ALIGN) & Group 33 (obs_v2) & Group 8 (JustFloat)
     sc_hall_geo = build_custom_telem_schema(
         group_id=32,
         code="bin_hall_geo",
         mode="bin32",
-        flags_layout="hall_v1",
+        flags_layout="hall_v2",
         fields=(
             FieldSpec("step_period", "ms", "u32", "step_q8_ms"),
             FieldSpec("step_elapsed", "ms", "u32", "step_q8_ms"),
@@ -1227,9 +1245,12 @@ def self_test() -> str:
         live_fields=("spd_obs", "step_period"),
     )
     assert build_bin32_dtype(sc_hall_geo).itemsize == BIN_FRAME_BYTES
-    g32 = pack_bin32_frame(32, 10, (5 | (4 << 3) | 0x40 | 0x80), (5120 * 5, 5120, 16384, 32768, 9830, 9800, -100, 500, 480, 3, -1), schema=sc_hall_geo)
+    g32 = pack_bin32_frame(32, 10, (8 | (4 << 4) | 0x80), (5120 * 5, 5120, 16384, 32768, 9830, 9800, -100, 500, 480, 3, -1), schema=sc_hall_geo)
     cols32, _ = decode_bin32_buffer(g32, sc_hall_geo, fs_foc_hz=20000.0, expected_div=1)
+    assert int(cols32["main_state"][0]) == 8  # MTR_STATE_ALIGN preserved without 3-bit truncation!
     assert int(cols32["hall_raw"][0]) == 4
+    assert int(cols32["new_edge"][0]) == 1
+    assert int(cols32["spd_valid"][0]) == 1
     assert abs(float(cols32["step_period_ms"][0]) - 5.0) < 1e-6
     assert int(cols32["hall_logical_idx"][0]) == 3
     assert int(cols32["hall_dir_sign"][0]) == -1
@@ -1298,7 +1319,7 @@ def self_test() -> str:
     assert describe_telem_group(17) == "BIN_INNER"
     assert resolve_telem_role("inner") == 17
 
-    return "TELEM_PROTO_SELF_TEST_PASS (CRC16 + 标准组16/17 obs_v2 + 声明式自定义组8/32/33 + hall_v1 + 通道身份帧0xFE + seq回绕丢帧)"
+    return "TELEM_PROTO_SELF_TEST_PASS (CRC16 + 标准组16/17 obs_v2 + 声明式自定义组8/32/33 + hall_v2 4-bit MainState + 通道身份帧0xFE + seq回绕丢帧)"
 
 
 if __name__ == "__main__":

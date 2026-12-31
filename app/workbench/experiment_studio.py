@@ -56,6 +56,7 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 import _app_paths as ap  # noqa: E402
+import _modbus_core as mt  # noqa: E402
 import _telem_capture as tc  # noqa: E402
 from workbench.comm_hub import FailureRecoveryReport, ModbusService  # noqa: E402
 from workbench.experiments import (  # noqa: E402
@@ -276,9 +277,48 @@ class _PluginRunWorker(QThread):
                 )
                 self.sig_log.emit(f"🛡 善后收口 [{recovery.failure_kind}]: {recovery.user_title}")
             else:
-                if self._exp.requires_motion:
-                    self._modbus.emergency_stop()
-                self._modbus.experiment_active = False
+                try:
+                    if self._exp.requires_motion:
+                        self._modbus.emergency_stop()
+                    caps = self._modbus.capabilities()
+                    allow_telem = True if caps is None else bool(caps.engine.fw_has_data_telem)
+                    if self._modbus.is_connected() and allow_telem:
+                        restore_map = ctx.entry_restore_map or {}
+                        tg_raw = restore_map.get("telem_group", 0)
+                        tg = 0 if tg_raw is None else int(tg_raw)
+                        td_raw = restore_map.get("telem_div")
+                        td = int(td_raw) if (td_raw is not None and int(td_raw) >= 1) else None
+                        self._telem.begin_reconfig()
+                        if td is not None:
+                            self._modbus.write_u32(mt.REG_TELEM_DIV, td)
+                        ok_g, _, _ = self._modbus.write_u32(mt.REG_TELEM_GROUP, tg)
+                        if ok_g:
+                            self._telem.flush_rx()
+                            if tg > 0:
+                                self._telem.configure_stream(
+                                    schema_id=tg,
+                                    div=td,
+                                    clear_ring=False,
+                                )
+                            else:
+                                self._telem.configure_stream(
+                                    protocol="off",
+                                    schema_id=0,
+                                    div=td,
+                                    clear_ring=False,
+                                )
+                                if getattr(self._telem, "_reconfig_active", False):
+                                    self._telem.cancel_reconfig()
+                        else:
+                            self._telem.cancel_reconfig()
+                except Exception:
+                    try:
+                        if getattr(self._telem, "_reconfig_active", False):
+                            self._telem.cancel_reconfig()
+                    except Exception:
+                        pass
+                finally:
+                    self._modbus.experiment_active = False
 
         meta = {
             "created_at": datetime.now().isoformat(timespec="seconds"),

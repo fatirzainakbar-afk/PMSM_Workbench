@@ -374,7 +374,7 @@ def _save_bin32_npz_and_csv(
     if csv_path is None:
         return
     field_cols = [f.col_name for f in schema.fields]
-    aux_flag_key = "hall_raw" if schema.flags_layout == "hall_v1" else "obs_mode"
+    aux_flag_key = "hall_raw" if schema.flags_layout in tp.HALL_FLAGS_LAYOUTS else "obs_mode"
     header = ["idx", "seq", "foc_tick", "t_foc_s", "rx_t_s", "phase", "main_state", aux_flag_key, "new_edge", "spd_valid", *field_cols]
     t_arr = cols["t_foc_s"]
     seq_arr = cols["seq"]
@@ -1059,11 +1059,17 @@ def main(argv: list[str] | None = None, *, propagate_cancel: bool = False) -> in
     import _od_profile as op
 
     board_profile: Any = None
-    ident = modbus.read_sys_identity()
-    if ident is not None:
-        board_profile = op.auto_discover_profile(ident.board_tag_str, ident.od_schema_hash)
+    ok_id, ident, _ = modbus.read_sys_identity()
+    if ok_id and ident is not None:
+        board_profile = op.auto_discover_profile(
+            ident.board_tag_str,
+            ident.od_schema_hash,
+            ext_profile_id=ident.ext_profile_id_str,
+        )
         if ident.foc_freq_hz > 0 and args.fs_hz == _read_default_foc_freq_hz():
             args.fs_hz = float(ident.foc_freq_hz)
+    else:
+        ident = None
 
     try:
         if groups is None:

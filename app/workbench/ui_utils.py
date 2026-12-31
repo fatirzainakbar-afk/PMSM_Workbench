@@ -362,8 +362,15 @@ class DeviceBoundCombo(QComboBox):
     def confirmed_data(self) -> Any:
         return self._confirmed_data
 
+    def find_data_index(self, data: Any) -> int:
+        """按 Python 值相等 (`==`) 查找条目索引（避免 PySide6 QVariant 对 tuple 等复合对象退化为指针比较）。"""
+        for i in range(self.count()):
+            if self.itemData(i) == data:
+                return i
+        return -1
+
     def _select_data_silently(self, data: Any) -> bool:
-        idx = self.findData(data)
+        idx = self.find_data_index(data)
         if idx < 0:
             return False
         self.blockSignals(True)
@@ -380,17 +387,18 @@ class DeviceBoundCombo(QComboBox):
         self.clear()
         for label, data in items:
             self.addItem(label, data)
+        fb_idx = self.find_data_index(fallback_data) if fallback_data is not None else -1
         if self._has_confirmed:
-            idx = self.findData(self._confirmed_data)
+            idx = self.find_data_index(self._confirmed_data)
             if idx >= 0:
                 self.setCurrentIndex(idx)
-            elif fallback_data is not None and self.findData(fallback_data) >= 0:
-                self.setCurrentIndex(self.findData(fallback_data))
+            elif fb_idx >= 0:
+                self.setCurrentIndex(fb_idx)
                 self._confirmed_data = fallback_data
             elif self.count() > 0:
                 self.setCurrentIndex(0)
-        elif fallback_data is not None and self.findData(fallback_data) >= 0:
-            self.setCurrentIndex(self.findData(fallback_data))
+        elif fb_idx >= 0:
+            self.setCurrentIndex(fb_idx)
         self.blockSignals(False)
 
     def sync_confirmed(self, data: Any, *, force: bool = False) -> bool:

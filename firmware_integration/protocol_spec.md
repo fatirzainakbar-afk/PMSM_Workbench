@@ -78,10 +78,13 @@
 | `0xFE22` | `OD_SCHEMA_HASH` | HEX32 | `od_profile.json` 的 32 位 FNV-1a 契约指纹（由 `pmsm_cli.py od-check --emit-schema` 生成；**填 `0` 表示跳过强指纹校验**，适合快速原型期） |
 | `0xFE24` | `SYS_CORE_VER` | VER32 | 底层控制算法/内核版本（可选，无独立内核可填 `0`） |
 
-> **可选物理基准扩展区（`0xFE26 ~ 0xFE2A`，单帧 `0x03 addr=0xFE26 count=6`）**：基础握手完成后，上位机会尝试读取以下 3 个可选只读扩展项用于物理量纲换算与离线参数辨识（未实现时直接按越界返回异常码 `0x02` 即可，不影响正常握手）：
+> **可选物理基准与声明式扩展包自描述区（`0xFE26 ~ 0xFE2E`，单帧 `0x03 addr=0xFE26 count=10`，兼容早期固件自动回退 `count=6`）**：基础握手完成后，上位机会优先读取以下 5 个可选只读扩展项用于物理量纲换算、离线参数辨识与声明式扩展包匹配（未实现时直接按越界返回异常码 `0x02` 即可，不影响正常握手）：
 > - `0xFE26` (`SYS_VBASE_MV`, U32)：基准相电压峰值（mV，通常为 $V_{\mathrm{rated}} / \sqrt{3}$）；
 > - `0xFE28` (`SYS_IBASE_MA`, U32)：基准相电流峰值（mA）；
-> - `0xFE2A` (`SYS_PWM_SCALE`, U32)：PWM 硬件刻度打包 `(PWMDeadtime_ns << 16) | PWMArr_ticks`。
+> - `0xFE2A` (`SYS_PWM_SCALE`, U32)：PWM 硬件刻度打包 `(PWMDeadtime_ns << 16) | PWMArr_ticks`；
+> - `0xFE2C` (`SYS_EXT_PROFILE_ID`, TAG4)：声明式扩展包四字节 ASCII 身份标识（填 `0` 回退至 `BOARD_TAG`）；
+> - `0xFE2E` (`SYS_EXT_CAP_MASK`, HEX32)：声明式扩展包能力位掩码（`b0=OD_PROFILE, b1=TELEM_GROUPS, b2=EXPERIMENTS, b3=CALIBRATION, b4=DIAG_VIEW`），详见 [`docs/固件扩展包接入规范.md`](../docs/固件扩展包接入规范.md)；
+> - `0xFE40` (`SYS_OUTER_FREQ_HZ`, U32)：外环执行频率（Hz，未实现返回 `0x02` 或返回 `0` 时自动回退 `0xFE12 SYS_FOC_FREQ_HZ`）。
 
 ### 2.4 固定核心域 0（`0x0000 ~ 0x0018`, RO, 26 寄存器）
 
@@ -173,7 +176,7 @@
   - `1..5`：**SDK 标准 VOFA+ JustFloat 4 通道**（`SYS_CHAN_CAPS` 置位 `b1 | b7`，每帧 20 B：`4×float32 LE + 00 00 80 7F`）：`1=SPEED (SpdRef, SpdCorr, SpdObs, Z2)`、`2=ADRC (SpdObs, Z2, IqRef, IqSync)`、`3=CURR (IqRef, IqFbk, IdFbk, UqRef)`、`4=PHASE (Ia, Ib, Ic, ElecAngle)`、`5=PWM (DutyA, DutyB, DutyC, Vbus)`；
   - `8..15`：**板级自定义 VOFA+ JustFloat 4 通道**（在工程 `od_profile.json` 的 `"telem_groups"."custom"` 中声明字段名、单位与换算）；
   - `16..19`：**SDK 标准 32 字节定点二进制科研帧**（`SYS_CHAN_CAPS` 置位 `b1 | b6`，`[0xAA, 0x55, seq(u16 LE), schema_id(u8), flags(u8), payload(24 B LE), crc16_modbus(u16 LE)]`，统一 `obs_v2` flags：`b[3:0]=MainState, b[5:4]=ObsMode, b[6]=NewEdge, b[7]=SpdValid`）：`16=BIN_ADRC/BIN_CTRL (12ch)`、`17=BIN_INNER (12ch 内环)`；
-  - `32..63`：**板级/科研自定义 32 字节定点二进制帧**（在 `od_profile.json` 的 `"telem_groups"."custom"` 中声明 24 B 字段表与 `flags_layout: "obs_v2" | "hall_v1"`，并可在 `"roles"` 中指定 `default_scope` / `ctrl` / `inner` 角色映射）。
+  - `32..63`：**板级/科研自定义 32 字节定点二进制帧**（在 `od_profile.json` 或独立 `telem_groups.json` 的 `"custom"` 中声明 24 B 字段表与 `flags_layout: "obs_v2" | "hall_v2"`，并可在 `"roles"` 中指定 `default_scope` / `ctrl` / `inner` 角色映射）。
 
 ---
 

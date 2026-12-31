@@ -70,6 +70,7 @@
 
 完整接入资源：
 - **开放协议完整规范**：[`firmware_integration/protocol_spec.md`](firmware_integration/protocol_spec.md)
+- **声明式固件扩展包接入规范**：[`docs/固件扩展包接入规范.md`](docs/固件扩展包接入规范.md)（`0xFE2C / 0xFE2E` 扩展自描述 + `manifest.json` / `od_profile.json` / `telem_groups.json`）
 - **零依赖纯 C99 最小参考从机**：[`firmware_integration/minimal_c_slave/README.md`](firmware_integration/minimal_c_slave/README.md)（可直接复制 `pmsm_wb_slave.{h,c}` 并在本机编译运行协议自测）
 - **公开示例对象字典**：[`profiles/DEMO_od_profile.json`](profiles/DEMO_od_profile.json)
 

@@ -811,7 +811,11 @@ class MainWindow(QMainWindow):
         self._board_identity = ident
         self._last_sensor_type = ident.sensor_type
 
-        prof = op.auto_discover_profile(ident.board_tag_str, ident.od_schema_hash)
+        prof = op.auto_discover_profile(
+            ident.board_tag_str,
+            ident.od_schema_hash,
+            ext_profile_id=ident.ext_profile_id_str,
+        )
         if prof is not None:
             allow, pkind, pmsg = op.verify_profile_against_board(
                 prof,
@@ -1023,6 +1027,7 @@ class MainWindow(QMainWindow):
         if self.tabs.currentWidget() is self.monitor_tab and self._telem_dormant_group is not None:
             self._wake_page_telem()
         self._sync_board_controls_async()
+        self.channel_bar.refresh_telem_pill()
 
     def _on_bench_finished(self, _all_ok: bool, _summary: str) -> None:
         self._poll_force_page = True
@@ -1033,6 +1038,7 @@ class MainWindow(QMainWindow):
             self._wake_page_telem()
         if self.modbus.is_connected():
             self._sync_board_controls_async()
+        self.channel_bar.refresh_telem_pill()
 
     def _on_estop(self) -> None:
         if self.studio_tab.is_running():
@@ -1264,15 +1270,39 @@ class MainWindow(QMainWindow):
         tg = int(cfg["telem_group"]) if "telem_group" in cfg else -1
         td = int(cfg["telem_div"]) if "telem_div" in cfg else -1
         if self._telem_dormant_group is not None:
-            # 页外休眠态下严禁被任何在途旧轮询改写流协议或下拉框遥测组，仅同步分频
+            # 页外休眠态下不覆盖示波器记住的遥测组，仅同步分频，并兜底纠偏板卡与本地引擎脱节
             if td >= 1:
                 self.scope_tab.sync_telem_ui(group_id=-1, div=td)
+            if tg == 0:
+                if self.telem.protocol != "off":
+                    self.telem.configure_stream(protocol="off", schema_id=0, clear_ring=False)
+                self.channel_bar.refresh_telem_pill()
+            elif (
+                tg > 0
+                and self.tabs.currentWidget() is not self.monitor_tab
+                and not self.studio_tab.is_running()
+                and not self.bench_tab.is_running()
+                and not self.modbus.experiment_active
+                and not self._reboot_in_progress
+            ):
+                if self.modbus.is_connected() and self._session_caps.engine.allow_telem_write:
+                    self.telem.begin_reconfig()
+                    ok_off, _, _ = self.modbus.write_u32(mt.REG_TELEM_GROUP, 0)
+                    if ok_off:
+                        self.telem.flush_rx()
+                        self.telem.configure_stream(protocol="off", schema_id=0, clear_ring=False)
+                        if getattr(self.telem, "_reconfig_active", False):
+                            self.telem.cancel_reconfig()
+                        self.channel_bar.set_telem_dormant(True, self._telem_dormant_group)
+                    else:
+                        self.telem.cancel_reconfig()
             return
         if self.tabs.currentWidget() is not self.monitor_tab:
             if td >= 1:
                 self.scope_tab.sync_telem_ui(group_id=-1, div=td)
             if tg == 0:
                 self.scope_tab.sync_telem_ui(group_id=0, div=-1)
+                self.channel_bar.refresh_telem_pill()
             elif tg > 0:
                 # 当前位于非实时监控页但板卡仍在发波：直接转入页外休眠，绝不把协议切为 bin32 造成绿色 0 Hz 假象
                 if not self._sleep_page_telem(group_override=tg, div_override=(td if td >= 1 else None)):

@@ -41,20 +41,26 @@ FIXED_RESERVED_RANGES: tuple[tuple[int, int, str], ...] = (
 )
 
 FIXED_CORE_NAMES: frozenset[str] = frozenset({
-    # 域 0 核心
+    # 域 0 核心 (0x0000..0x0018)
     "FAULT_CODE", "MAIN_STATE", "SPD_OBS", "SPD_FBK", "IQ_FBK", "ID_FBK",
     "VBUS_FBK", "ELEC_ANGLE", "MECH_ANGLE", "QUIESCENT", "CAPS",
     "STATUS_FLAGS", "TEMP_DC", "POS_FBK",
-    # 域 1 核心
+    # 域 1 核心 (0x0100..0x011E)
     "RUN_CMD", "FAULT_CLR", "CTRL_MODE", "TELEM_GROUP", "SPD_TARGET",
-    "POS_TARGET", "POS_MODE", "ID_SHADOW", "IQ_SHADOW", "UD_SHADOW",
+    "POS_TARGET", "ID_SHADOW", "IQ_SHADOW", "UD_SHADOW",
     "UQ_SHADOW", "SYNC_TOKEN", "VF_STEP", "STOP_MODE", "TELEM_DIV", "SYS_CMD",
-    # 高位系统区 + 协议锁
+    # 高位系统自描述区 (0xFE00..0xFE24) + 扩展/快照/外环拓扑区 (0xFE26..0xFE40) + 协议锁 (0xFF00)
     "SYS_MAGIC", "SYS_PROTO_VER", "SYS_BOARD_TAG", "SYS_FW_VER", "SYS_UID32",
     "SYS_CHAN_CAPS", "SYS_MOTOR_CAPS", "SYS_SENSOR_TYPE", "SYS_SENSOR_MASK",
     "SYS_FOC_FREQ_HZ", "SYS_POLE_PAIRS", "SYS_SPD_BASE_RPM", "SYS_SPD_MIN_PU",
     "SYS_SPD_MAX_PU", "SYS_REG_TYPES", "OD_EPOCH", "NVM_STATE",
-    "OD_SCHEMA_HASH", "SYS_CORE_VER", "LOCK_CTRL",
+    "OD_SCHEMA_HASH", "SYS_CORE_VER",
+    "SYS_VBASE_MV", "SYS_IBASE_MA", "SYS_PWM_SCALE", "SYS_EXT_PROFILE_ID", "SYS_EXT_CAP_MASK",
+    "FAULT_SNAP_META", "FAULT_SNAP_FIRST", "FAULT_SNAP_SPD", "FAULT_SNAP_SREF",
+    "FAULT_SNAP_IQ", "FAULT_SNAP_IQREF", "FAULT_SNAP_VBUS", "FAULT_SNAP_AUX",
+    "SYS_FAULT_META", "SYS_FAULT_FIRST", "SYS_FAULT_SPD_FBK", "SYS_FAULT_SPD_REF",
+    "SYS_FAULT_IQ_FBK", "SYS_FAULT_IQ_REF", "SYS_FAULT_VBUS", "SYS_FAULT_AUX",
+    "SYS_OUTER_FREQ_HZ", "LOCK_CTRL",
 })
 
 VALID_DTYPES: frozenset[str] = frozenset({
@@ -182,6 +188,20 @@ class OdTelemCustomDef:
 
 
 @dataclass(frozen=True)
+class ExtensionManifest:
+    """声明式固件扩展包清单 (`Config/manifest.json`)。"""
+    schema_version: int
+    ext_profile_id: str
+    board_tag: str
+    board_name: str
+    description: str
+    od_profile_file: str = "od_profile.json"
+    telem_groups_file: str | None = None
+    experiments: tuple[str, ...] = ()
+    source_path: Path | None = None
+
+
+@dataclass(frozen=True)
 class OdProfile:
     schema_version: int
     board_tag: str
@@ -197,6 +217,10 @@ class OdProfile:
     telem_standard_ids: tuple[int, ...] = (1, 2, 3, 4, 5, 16, 17)
     telem_roles: dict[str, int] = field(default_factory=lambda: {"default_scope": 16, "ctrl": 16, "inner": 17})
     telem_custom_defs: tuple[OdTelemCustomDef, ...] = ()
+    ext_profile_id: str = ""
+    recommended_experiments: tuple[str, ...] = ()
+    manifest_path: Path | None = None
+    telem_groups_path: Path | None = None
 
     @property
     def telem_custom_schemas(self) -> dict[int, _tp.TelemSchema]:
@@ -704,18 +728,200 @@ def parse_od_profile_dict(data: dict[str, Any], *, source_path: Path | None = No
     )
 
 
-def load_od_profile(path: str | Path) -> OdProfile:
-    """从磁盘 JSON 文件加载并严格校验 OdProfile。"""
-    p = Path(path).expanduser().resolve()
+def _load_json_object(p: Path, label: str) -> dict[str, Any]:
     if not p.is_file():
-        raise OdProfileError(f"描述文件不存在: {p}")
+        raise OdProfileError(f"{label}不存在: {p}")
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
-        raise OdProfileError(f"JSON 语法错误 ({p.name} 第 {e.lineno} 行第 {e.colno} 列): {e.msg}") from e
+        raise OdProfileError(f"{label} JSON 语法错误 ({p.name} 第 {e.lineno} 行第 {e.colno} 列): {e.msg}") from e
     except OSError as e:
-        raise OdProfileError(f"无法读取文件 {p}: {e}") from e
-    return parse_od_profile_dict(raw, source_path=p)
+        raise OdProfileError(f"无法读取{label} {p}: {e}") from e
+    if not isinstance(raw, dict):
+        raise OdProfileError(f"{label}根节点必须为 JSON 对象 ({p.name})")
+    return raw
+
+
+def parse_extension_manifest_dict(data: dict[str, Any], *, source_path: Path | None = None) -> ExtensionManifest:
+    """解析并严格校验固件扩展包清单 (`manifest.json`)。"""
+    sv = data.get("schema_version")
+    if sv != SCHEMA_VERSION_SUPPORTED:
+        raise OdProfileError(f"manifest.json 不支持的 schema_version={sv!r}（当前仅支持 {SCHEMA_VERSION_SUPPORTED}）")
+
+    ext_id = data.get("ext_profile_id")
+    if not isinstance(ext_id, str) or not _BOARD_TAG_RE.match(ext_id):
+        raise OdProfileError(f"manifest.json ext_profile_id 必须为 4 位可见 ASCII 字符，收到 {ext_id!r}")
+
+    board_tag = data.get("board_tag", ext_id)
+    if not isinstance(board_tag, str) or not _BOARD_TAG_RE.match(board_tag):
+        raise OdProfileError(f"manifest.json board_tag 必须为 4 位可见 ASCII 字符，收到 {board_tag!r}")
+
+    board_name = str(data.get("board_name", board_tag)).strip() or board_tag
+    description = str(data.get("description", "")).strip()
+
+    files_raw = data.get("files", {})
+    if not isinstance(files_raw, dict):
+        raise OdProfileError("manifest.json files 必须为对象")
+    od_file = str(files_raw.get("od_profile", "od_profile.json")).strip()
+    if not od_file:
+        raise OdProfileError("manifest.json files.od_profile 不能为空")
+    tg_raw = files_raw.get("telem_groups")
+    tg_file: str | None = None
+    if tg_raw is not None:
+        if not isinstance(tg_raw, str) or not tg_raw.strip():
+            raise OdProfileError("manifest.json files.telem_groups 必须为非空相对路径字符串")
+        tg_file = tg_raw.strip()
+
+    exps_raw = data.get("experiments", [])
+    if not isinstance(exps_raw, list) or not all(isinstance(x, str) and x.strip() for x in exps_raw):
+        raise OdProfileError("manifest.json experiments 必须为非空字符串列表")
+
+    return ExtensionManifest(
+        schema_version=sv,
+        ext_profile_id=ext_id,
+        board_tag=board_tag,
+        board_name=board_name,
+        description=description,
+        od_profile_file=od_file,
+        telem_groups_file=tg_file,
+        experiments=tuple(x.strip() for x in exps_raw),
+        source_path=source_path,
+    )
+
+
+def load_extension_manifest(path: str | Path) -> ExtensionManifest:
+    """从磁盘加载并校验 `manifest.json`。"""
+    p = Path(path).expanduser().resolve()
+    raw = _load_json_object(p, "扩展包清单 manifest.json")
+    return parse_extension_manifest_dict(raw, source_path=p)
+
+
+def load_telem_groups_file(
+    path: str | Path,
+    *,
+    expected_ext_profile_id: str | None = None,
+) -> tuple[str, tuple[int, ...], dict[str, int], tuple[OdTelemCustomDef, ...]]:
+    """从独立 `telem_groups.json` 加载并严格校验声明式遥测组与角色。"""
+    p = Path(path).expanduser().resolve()
+    raw = _load_json_object(p, "独立遥测组声明 telem_groups.json")
+    sv = raw.get("schema_version")
+    if sv != SCHEMA_VERSION_SUPPORTED:
+        raise OdProfileError(
+            f"telem_groups.json 不支持的 schema_version={sv!r}（当前仅支持 {SCHEMA_VERSION_SUPPORTED}）"
+        )
+    ext_id = raw.get("ext_profile_id")
+    if not isinstance(ext_id, str) or not _BOARD_TAG_RE.match(ext_id):
+        raise OdProfileError(f"telem_groups.json ext_profile_id 必须为 4 位可见 ASCII 字符，收到 {ext_id!r}")
+    if expected_ext_profile_id and ext_id != expected_ext_profile_id:
+        raise OdProfileError(
+            f"telem_groups.json ext_profile_id='{ext_id}' 与 manifest/板卡 '{expected_ext_profile_id}' 不一致"
+        )
+    _, std_ids, roles, custom_defs = _parse_telem_groups(raw)
+    return ext_id, std_ids, roles, custom_defs
+
+
+def _attach_sibling_extension_files(
+    prof: OdProfile,
+    *,
+    manifest: ExtensionManifest | None = None,
+    telem_groups_path: Path | None = None,
+) -> OdProfile:
+    """将同目录 `manifest.json` 与独立 `telem_groups.json` 合并附加到 `OdProfile`（不改变 `schema_hash`）。"""
+    eff_ext_id = manifest.ext_profile_id if manifest is not None else prof.ext_profile_id
+    eff_exps = manifest.experiments if manifest is not None else prof.recommended_experiments
+    eff_man_path = manifest.source_path if manifest is not None else prof.manifest_path
+    has_telem = prof.has_telem_spec
+    std_ids = prof.telem_standard_ids
+    roles = prof.telem_roles
+    custom_defs = prof.telem_custom_defs
+    eff_tg_path = prof.telem_groups_path
+
+    if manifest is not None and manifest.board_tag != prof.board_tag:
+        raise OdProfileError(
+            f"manifest.json board_tag='{manifest.board_tag}' 与 {prof.source_path.name if prof.source_path else 'od_profile.json'} "
+            f"board_tag='{prof.board_tag}' 不一致"
+        )
+
+    if telem_groups_path is not None and telem_groups_path.is_file():
+        tg_ext_id, std_ids, roles, custom_defs = load_telem_groups_file(
+            telem_groups_path,
+            expected_ext_profile_id=(eff_ext_id or None),
+        )
+        if not eff_ext_id:
+            eff_ext_id = tg_ext_id
+        has_telem = True
+        eff_tg_path = telem_groups_path.resolve()
+
+    return OdProfile(
+        schema_version=prof.schema_version,
+        board_tag=prof.board_tag,
+        board_name=prof.board_name,
+        fw_ver=prof.fw_ver,
+        description=prof.description,
+        zones=prof.zones,
+        enums=prof.enums,
+        objects=prof.objects,
+        schema_hash=prof.schema_hash,
+        source_path=prof.source_path,
+        has_telem_spec=has_telem,
+        telem_standard_ids=std_ids,
+        telem_roles=roles,
+        telem_custom_defs=custom_defs,
+        ext_profile_id=eff_ext_id,
+        recommended_experiments=eff_exps,
+        manifest_path=eff_man_path,
+        telem_groups_path=eff_tg_path,
+    )
+
+
+def load_extension_pack(path_or_dir: str | Path) -> tuple[OdProfile, ExtensionManifest | None]:
+    """统一加载声明式固件扩展包（支持传入 `Config/` 目录、`manifest.json` 或 `od_profile.json`）。"""
+    p = Path(path_or_dir).expanduser().resolve()
+    if p.is_dir():
+        man_p = p / "manifest.json"
+        if man_p.is_file():
+            p = man_p
+        else:
+            p = p / "od_profile.json"
+
+    if p.name == "manifest.json":
+        man = load_extension_manifest(p)
+        base_dir = p.parent
+        od_p = (base_dir / man.od_profile_file).resolve()
+        raw_od = _load_json_object(od_p, "对象字典描述文件 od_profile.json")
+        prof = parse_od_profile_dict(raw_od, source_path=od_p)
+        tg_p: Path | None = None
+        if man.telem_groups_file is not None:
+            tg_p = (base_dir / man.telem_groups_file).resolve()
+            if not tg_p.is_file():
+                raise OdProfileError(f"manifest.json 引用的 telem_groups 文件不存在: {tg_p}")
+        return _attach_sibling_extension_files(prof, manifest=man, telem_groups_path=tg_p), man
+
+    raw_od = _load_json_object(p, "对象字典描述文件 od_profile.json")
+    prof = parse_od_profile_dict(raw_od, source_path=p)
+    base_dir = p.parent
+    man_cand = base_dir / "manifest.json"
+    man: ExtensionManifest | None = None
+    tg_p = base_dir / "telem_groups.json"
+    if man_cand.is_file():
+        man_try = load_extension_manifest(man_cand)
+        if (base_dir / man_try.od_profile_file).resolve() == p:
+            man = man_try
+            if man.telem_groups_file is not None:
+                tg_p = (base_dir / man.telem_groups_file).resolve()
+                if not tg_p.is_file():
+                    raise OdProfileError(f"manifest.json 引用的 telem_groups 文件不存在: {tg_p}")
+            else:
+                tg_p = None
+    if tg_p is not None and not tg_p.is_file():
+        tg_p = None
+    return _attach_sibling_extension_files(prof, manifest=man, telem_groups_path=tg_p), man
+
+
+def load_od_profile(path: str | Path) -> OdProfile:
+    """从磁盘 JSON 文件或扩展包目录加载并严格校验 OdProfile（自动联动同目录 manifest.json 与 telem_groups.json）。"""
+    prof, _ = load_extension_pack(path)
+    return prof
 
 
 def verify_profile_against_board(
@@ -769,10 +975,10 @@ def _user_registry_path() -> Path:
 
 
 def _load_user_registry() -> dict[str, Any]:
-    p = _user_registry_path()
-    if not p.is_file():
-        return {"by_tag": {}, "recent": []}
     try:
+        p = _user_registry_path()
+        if not p.is_file():
+            return {"by_tag": {}, "recent": []}
         data = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return {
@@ -801,33 +1007,45 @@ def remember_profile_path(board_tag: str, path: str | Path) -> None:
 
 
 def get_builtin_profile_paths() -> list[Path]:
-    """扫描用户扩展目录、开发态相邻固件工程以及独立仓库/安装包内置的官方描述文件。"""
+    """扫描用户扩展目录、开发态相邻固件工程以及独立仓库/安装包内置的扩展包与描述文件。"""
     candidates: list[Path] = []
-    # 1. 用户自定义放置目录 (~/Documents/PMSM_Workbench/profiles/*.json)
-    user_pdir = ap.user_profiles_dir()
-    if user_pdir.is_dir():
-        candidates.extend(sorted(user_pdir.glob("*.json")))
-    # 2. 源码开发态（位于研究工作区时）：优先匹配同工作区最新编辑的 SDK 评估板与产品工程字典
+    # 1. 用户自定义放置目录 (~/Documents/PMSM_Workbench/profiles/{*/manifest.json, *.json})
+    try:
+        user_pdir = ap.user_profiles_dir()
+        if user_pdir.is_dir():
+            candidates.extend(sorted(user_pdir.glob("*/manifest.json")))
+            candidates.extend(sorted(user_pdir.glob("*.json")))
+    except OSError:
+        pass
+    # 2. 源码开发态（位于研究工作区时）：优先发现同工作区 SDK 评估板声明式扩展包与产品工程字典
     ws_root = ap.sibling_workspace_root()
     if ws_root is not None:
         targets_dir = ws_root / "embedded" / "PMSM_SDK_V3" / "Targets"
         if targets_dir.is_dir():
+            candidates.extend(sorted(targets_dir.glob("*/Config/manifest.json")))
             candidates.extend(sorted(targets_dir.glob("*/Config/od_profile.json")))
         proj_dir = ws_root / "项目"
         if proj_dir.is_dir():
+            candidates.extend(sorted(proj_dir.glob("*/Config/manifest.json")))
             candidates.extend(sorted(proj_dir.glob("*/Config/od_profile.json")))
-    # 3. 独立仓库 / 冻结安装包内置公开板卡与示例描述文件 (profiles/*.json 或 bundled_profiles/*.json)
+    # 3. 独立仓库 / 冻结安装包内置扩展包与示例描述文件
     bundled_pdir = ap.bundled_profiles_dir()
     if bundled_pdir is not None:
+        candidates.extend(sorted(bundled_pdir.glob("*/manifest.json")))
         candidates.extend(sorted(bundled_pdir.glob("*.json")))
     return candidates
 
 
-def auto_discover_profile(board_tag: str, fw_schema_hash: int = 0) -> OdProfile | None:
+def auto_discover_profile(
+    board_tag: str,
+    fw_schema_hash: int = 0,
+    *,
+    ext_profile_id: str = "",
+) -> OdProfile | None:
     """
-    按优先级自动查找匹配 board_tag 的外部描述文件:
-    1. 用户上次为该 board_tag 手动选中的路径（优先完全命中哈希）；
-    2. 内置 SDK / 工作区工程中的 Config/od_profile.json；
+    按优先级自动查找匹配 `ext_profile_id` (`0xFE2C`) 或 `board_tag` (`0xFE04`) 的声明式扩展包/描述文件:
+    1. 用户上次为该身份手动选中的路径（优先完全命中哈希）；
+    2. 同工作区或内置扩展包 (`Config/manifest.json` + `od_profile.json` + `telem_groups.json`)；
     3. 用户最近历史路径列表。
     """
     reg = _load_user_registry()
@@ -835,11 +1053,15 @@ def auto_discover_profile(board_tag: str, fw_schema_hash: int = 0) -> OdProfile 
     seen: set[str] = set()
 
     def _add(p: Path) -> None:
-        ps = str(p.expanduser())
+        ps = str(p.expanduser().resolve()) if p.exists() else str(p.expanduser())
         if ps not in seen and p.is_file():
             seen.add(ps)
             cand_paths.append(p)
 
+    if ext_profile_id:
+        mapped_ext = reg["by_tag"].get(ext_profile_id)
+        if isinstance(mapped_ext, str):
+            _add(Path(mapped_ext))
     mapped = reg["by_tag"].get(board_tag)
     if isinstance(mapped, str):
         _add(Path(mapped))
@@ -849,15 +1071,40 @@ def auto_discover_profile(board_tag: str, fw_schema_hash: int = 0) -> OdProfile 
         if isinstance(r, str):
             _add(Path(r))
 
-    tag_fallback: OdProfile | None = None
+    loaded: list[OdProfile] = []
+    seen_od_paths: set[str] = set()
     for p in cand_paths:
         try:
             prof = load_od_profile(p)
         except OdProfileError:
             continue
+        key = str(prof.source_path) if prof.source_path else str(p)
+        if key in seen_od_paths:
+            continue
+        seen_od_paths.add(key)
+        loaded.append(prof)
+
+    target_hash = fw_schema_hash & 0xFFFFFFFF
+
+    # 第一优先级：精确匹配固件 0xFE2C 声明的 ext_profile_id
+    if ext_profile_id:
+        ext_fallback: OdProfile | None = None
+        for prof in loaded:
+            if prof.ext_profile_id != ext_profile_id:
+                continue
+            if target_hash == 0 or prof.schema_hash == target_hash:
+                return prof
+            if ext_fallback is None:
+                ext_fallback = prof
+        if ext_fallback is not None:
+            return ext_fallback
+
+    # 第二优先级：兼容旧固件，按 0xFE04 board_tag 匹配
+    tag_fallback: OdProfile | None = None
+    for prof in loaded:
         if prof.board_tag != board_tag:
             continue
-        if fw_schema_hash == 0 or prof.schema_hash == (fw_schema_hash & 0xFFFFFFFF):
+        if target_hash == 0 or prof.schema_hash == target_hash:
             return prof
         if tag_fallback is None:
             tag_fallback = prof
@@ -1036,7 +1283,168 @@ def run_self_test() -> None:
         else:
             raise AssertionError("预期 telem_groups 校验抛出 OdProfileError 但未抛出")
 
-    print("OD_PROFILE_SELF_TEST_PASS (JSON 规则校验 + 固定域越界拦截 + 声明式 telem_groups + FNV-1a 契约指纹 + 板型/哈希防呆)")
+    # 校验独立声明式扩展包目录 (manifest.json + 无内联遥测的 od_profile.json + 独立 telem_groups.json)
+    import struct
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="pmsm_ext_pack_") as td:
+        pack_dir = Path(td)
+        (pack_dir / "od_profile.json").write_text(json.dumps(sample_ok, ensure_ascii=False), encoding="utf-8")
+        (pack_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "ext_profile_id": "XPK1",
+                    "board_tag": "TEST",
+                    "board_name": "扩展包测试板",
+                    "description": "声明式扩展包离线自检",
+                    "files": {
+                        "od_profile": "od_profile.json",
+                        "telem_groups": "telem_groups.json",
+                    },
+                    "experiments": ["STD_001"],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (pack_dir / "telem_groups.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "ext_profile_id": "XPK1",
+                    "standard": [1, 3, 16, 17],
+                    "roles": {"default_scope": 35, "ctrl": 35, "inner": 17},
+                    "custom": [
+                        {
+                            "id": 9,
+                            "code": "jf_ext_demo",
+                            "mode": "justfloat",
+                            "fields": [
+                                {"name": "a", "unit": "PU", "ctype": "f32", "kind": "q16"},
+                                {"name": "b", "unit": "PU", "ctype": "f32", "kind": "q16"},
+                                {"name": "c", "unit": "deg", "ctype": "f32", "kind": "angle_deg"},
+                                {"name": "d", "unit": "ms", "ctype": "f32", "kind": "step_q8_ms"},
+                            ],
+                        },
+                        {
+                            "id": 35,
+                            "code": "bin_ext_demo",
+                            "mode": "bin32",
+                            "flags_layout": "obs_v2",
+                            "spd_field": "spd_gt",
+                            "fields": [
+                                {"name": "spd_gt", "unit": "PU", "ctype": "i16", "kind": "q14"},
+                                {"name": "step_p", "unit": "ms", "ctype": "u32", "kind": "step_q8_ms"},
+                                {"name": "elec", "unit": "deg", "ctype": "u16", "kind": "angle_deg"},
+                                {"name": "f0", "unit": "PU", "ctype": "i16", "kind": "q14"},
+                                {"name": "f1", "unit": "PU", "ctype": "i16", "kind": "q14"},
+                                {"name": "f2", "unit": "PU", "ctype": "i16", "kind": "q14"},
+                                {"name": "f3", "unit": "PU", "ctype": "i16", "kind": "q14"},
+                                {"name": "f4", "unit": "PU", "ctype": "i16", "kind": "q14"},
+                                {"name": "f5", "unit": "PU", "ctype": "i16", "kind": "q14"},
+                                {"name": "f6", "unit": "PU", "ctype": "i16", "kind": "q14"},
+                                {"name": "k_shift", "unit": "bits", "ctype": "u8", "kind": "raw"},
+                                {"name": "align_st", "unit": "code", "ctype": "u8", "kind": "raw"},
+                            ],
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        prof_pack, man = load_extension_pack(pack_dir)
+        assert man is not None and man.ext_profile_id == "XPK1"
+        assert prof_pack.ext_profile_id == "XPK1"
+        assert prof_pack.schema_hash == prof.schema_hash
+        assert prof_pack.has_telem_spec and prof_pack.telem_roles["default_scope"] == 35
+        sc35 = _tp.resolve_telem_schema(35, profile=prof_pack)
+        assert sc35 is not None and sc35.is_binary and sc35.code == "bin_ext_demo"
+        # 动态解码自定义 BIN32 组 35（零硬编码）
+        body = (
+            b"\xaa\x55"
+            + struct.pack("<HBB", 12, 35, 0xD5)
+            + struct.pack(sc35.payload_fmt, 8192, 2560, 16384, 0, 0, 0, 0, 0, 0, 0, 8, 2)
+        )
+        crc = _tp.crc16_modbus(body)
+        raw_frame = body + struct.pack("<H", crc)
+        cols, stats = _tp.decode_bin32_buffer(raw_frame, sc35, fs_foc_hz=20000.0)
+        assert stats["dropped_frames"] == 0
+        assert abs(float(cols["spd_gt_PU"][0]) - 0.5) < 1e-4
+        assert abs(float(cols["elec_deg"][0]) - 90.0) < 1e-3
+        assert int(cols["k_shift_bits"][0]) == 8 and int(cols["align_st_code"][0]) == 2
+
+        # 校验负例：telem_groups.json ext_profile_id 与 manifest 不一致必须拦截
+        bad_tg = json.loads((pack_dir / "telem_groups.json").read_text(encoding="utf-8"))
+        bad_tg["ext_profile_id"] = "BAD1"
+        (pack_dir / "telem_groups.json").write_text(json.dumps(bad_tg), encoding="utf-8")
+        try:
+            load_extension_pack(pack_dir)
+        except OdProfileError:
+            pass
+        else:
+            raise AssertionError("预期 ext_profile_id 不一致抛出 OdProfileError 但未抛出")
+
+    # 校验 0xFE2C/0xFE2E 握手探针 (count=10) 与旧固件自动回退 (count=6)
+    import _bench_comm as bc
+
+    def _u32_to_2regs(v: int) -> list[int]:
+        return [v & 0xFFFF, (v >> 16) & 0xFFFF]
+
+    base_words: list[int] = []
+    for w in (
+        _mc.SYS_MAGIC_VAL, _mc.SYS_PROTO_VER_MIN, 0x43353632, 0x00030400, 0x11223344,
+        _mc.CHAN_CAP_CMD_MODBUS | _mc.CHAN_CAP_DATA_TELEM, 0x00210101, 1, 2,
+        20000, 7, 3000, 0, 65536, (4 << 16) | (1 << 8) | 1, 1, 0, 0x12345678, 0x00030400,
+    ):
+        base_words.extend(_u32_to_2regs(w))
+    ext10_words = (
+        _u32_to_2regs(27713)
+        + _u32_to_2regs(20000)
+        + _u32_to_2regs((500 << 16) | 3600)
+        + _u32_to_2regs(0x43353632)
+        + _u32_to_2regs(
+            _mc.EXT_CAP_OD_PROFILE
+            | _mc.EXT_CAP_TELEM_GROUPS
+            | _mc.EXT_CAP_CALIBRATION
+            | _mc.EXT_CAP_DIAG_VIEW
+        )
+    )
+
+    class _MockExtDrv(bc.ModbusDriver):
+        def __init__(self, support_ext10: bool, outer_hz: int = 0) -> None:
+            self._support_ext10 = support_ext10
+            self._outer_hz = outer_hz
+
+        def read_regs(self, addr: int, count: int, **_kw: Any) -> tuple[bool, list[int] | None, int | None, str]:
+            if addr == _mc.REG_SYS_BASE and count == _mc.SYS_REG_COUNT:
+                return True, list(base_words), None, ""
+            if addr == _mc.REG_SYS_EXT_BASE and count == _mc.SYS_EXT_REG_COUNT:
+                if self._support_ext10:
+                    return True, list(ext10_words), None, ""
+                return False, None, 2, "illegal address"
+            if addr == _mc.REG_SYS_EXT_BASE and count == _mc.SYS_EXT_REG_COUNT_V1:
+                return True, list(ext10_words[:6]), None, ""
+            if addr == _mc.REG_SYS_OUTER_FREQ_HZ and count == 2:
+                if self._outer_hz > 0:
+                    return True, _u32_to_2regs(self._outer_hz), None, ""
+                return False, None, 2, "illegal address"
+            return False, None, 2, "unexpected"
+
+    ok_new, id_new, _ = _MockExtDrv(True, outer_hz=2000).read_sys_identity()
+    assert ok_new and id_new is not None
+    assert id_new.ext_profile_id_str == "C562" and id_new.has_ext_telem_groups and id_new.vbase_mv == 27713
+    assert id_new.has_ext_calibration and id_new.has_ext_diag_view
+    assert id_new.foc_freq_hz == 20000 and id_new.outer_freq_hz == 2000
+
+    ok_old, id_old, _ = _MockExtDrv(False, outer_hz=0).read_sys_identity()
+    assert ok_old and id_old is not None
+    assert id_old.ext_profile_id == 0 and id_old.ext_cap_mask == 0 and id_old.effective_ext_id == "C562"
+    assert id_old.vbase_mv == 27713 and id_old.ibase_ma == 20000 and id_old.pwm_arr_ticks == 3600
+    assert id_old.foc_freq_hz == 20000 and id_old.outer_freq_hz == 20000
+
+    print("OD_PROFILE_SELF_TEST_PASS (JSON 规则校验 + 固定域越界拦截 + 声明式扩展包/独立 telem_groups + 0xFE2C/2E 握手与回退 + FNV-1a 指纹)")
 
 
 if __name__ == "__main__":

@@ -84,6 +84,9 @@ class SimProfileSpec:
     vbase_mv: int = 0
     ibase_ma: int = 0
     pwm_scale: int = 0
+    ext_profile_id: str = ""
+    ext_cap_mask: int = 0
+    outer_freq_hz: int = 0
 
 
 def _pack_tag4(tag: str) -> int:
@@ -134,6 +137,12 @@ def build_profile_spec(name: str, board_tag_override: str | None = None) -> SimP
             vbase_mv=27713,
             ibase_ma=20000,
             pwm_scale=(500 << 16) | 4250,
+            ext_profile_id=tag,
+            ext_cap_mask=(
+                mt.EXT_CAP_OD_PROFILE
+                | mt.EXT_CAP_TELEM_GROUPS
+                | mt.EXT_CAP_EXPERIMENTS
+            ),
         )
 
     if key == "release":
@@ -157,6 +166,12 @@ def build_profile_spec(name: str, board_tag_override: str | None = None) -> SimP
             vbase_mv=27713,
             ibase_ma=20000,
             pwm_scale=(500 << 16) | 4250,
+            ext_profile_id=tag,
+            ext_cap_mask=(
+                mt.EXT_CAP_OD_PROFILE
+                | mt.EXT_CAP_TELEM_GROUPS
+                | mt.EXT_CAP_EXPERIMENTS
+            ),
         )
 
     if key == "minimal":
@@ -643,8 +658,8 @@ class VirtualPMSMBoard:
         if (addr & 1) != 0:
             return _EXC_ILLEGAL_ADDR, 0
 
-        # 0xFE00..0xFE2A 系统自描述区 (单帧 38 regs 基础块 + 可选 6 regs 物理刻度扩展块)
-        if mt.REG_SYS_BASE <= addr <= mt.REG_SYS_PWM_SCALE:
+        # 0xFE00..0xFE2E 系统自描述区 (38 regs 基础块 + 6/10 regs 物理刻度与扩展包自描述块)
+        if mt.REG_SYS_BASE <= addr <= mt.REG_SYS_EXT_CAP_MASK:
             sys_map: dict[int, int] = {
                 mt.REG_SYS_MAGIC: mt.SYS_MAGIC_VAL,
                 mt.REG_SYS_PROTO_VER: mt.SYS_PROTO_VER_MIN,
@@ -670,9 +685,21 @@ class VirtualPMSMBoard:
                 sys_map[mt.REG_SYS_VBASE_MV] = self.spec.vbase_mv
                 sys_map[mt.REG_SYS_IBASE_MA] = self.spec.ibase_ma
                 sys_map[mt.REG_SYS_PWM_SCALE] = self.spec.pwm_scale
+            if self.spec.ext_profile_id or self.spec.ext_cap_mask:
+                sys_map[mt.REG_SYS_EXT_PROFILE_ID] = (
+                    _pack_tag4(self.spec.ext_profile_id) if self.spec.ext_profile_id else 0
+                )
+                sys_map[mt.REG_SYS_EXT_CAP_MASK] = self.spec.ext_cap_mask
             if addr in sys_map:
                 return _EXC_OK, sys_map[addr] & 0xFFFFFFFF
             return _EXC_ILLEGAL_ADDR, 0
+
+        # 0xFE40 外环执行频率扩展自描述区 (1 × U32 = 2 regs, RO；legacy 画像模拟旧固件未实现回退)
+        if addr == mt.REG_SYS_OUTER_FREQ_HZ:
+            if self.spec.key == "legacy":
+                return _EXC_ILLEGAL_ADDR, 0
+            eff_outer = self.spec.outer_freq_hz if self.spec.outer_freq_hz > 0 else self.spec.foc_freq_hz
+            return _EXC_OK, eff_outer & 0xFFFFFFFF
 
         # 0xFE30..0xFE3E 首因故障冻结黑匣子快照区 (8 × U32 = 16 regs, RO)
         if mt.REG_SYS_FAULT_BASE <= addr <= mt.REG_SYS_FAULT_AUX:
@@ -1105,9 +1132,14 @@ class VirtualPMSMBoard:
             body = struct.pack("<2BHBB", 0xAA, 0x55, seq, 17, obs_flags) + payload
             return body + struct.pack("<H", tp.crc16_modbus(body))
 
-        if code == "bin_hall_geo":  # 板级自定义 BIN_HALL_GEO (hall_v1 flags)
+        if code == "bin_hall_geo":  # 板级自定义 BIN_HALL_GEO (hall_v2 4-bit MainState，兼容旧 hall_v1)
             sector = int((self.elec_angle_ticks % 65536.0) // (65536.0 / 6.0)) % 6
-            hall_flags = (self.state & 0x07) | (((sector + 1) & 0x07) << 3) | (0x80 if obs_mode == 1 else 0x00)
+            fl_layout = sc.flags_layout if sc is not None else "hall_v2"
+            if fl_layout == "hall_v1":
+                hall_flags = (self.state & 0x07) | (((sector + 1) & 0x07) << 3) | (0x80 if obs_mode == 1 else 0x00)
+            else:
+                new_edge_bit = 0x80 if (obs_mode == 1 and (seq % 8) == 0) else 0x00
+                hall_flags = (self.state & 0x0F) | (((sector + 1) & 0x07) << 4) | new_edge_bit
             step_foc_ticks = float(self.spec.foc_freq_hz) / max(1.0, abs(self.spd_pu) * (self.spec.spd_base_rpm / 60.0) * 6.0 * self.spec.pole_pairs)
             step_per_q8 = int(max(256, min(0x7FFFFFFF, round(step_foc_ticks * 256.0))))
             step_el_q8 = int((self.elec_angle_ticks % (65536.0 / 6.0)) / (65536.0 / 6.0) * step_per_q8)

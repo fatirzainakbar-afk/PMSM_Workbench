@@ -230,7 +230,9 @@ class BenchRunnerBase:
         prof_arg = getattr(self.args, "profile", None)
         try:
             prof = op.load_od_profile(prof_arg) if prof_arg else op.auto_discover_profile(
-                ident.board_tag_str, ident.od_schema_hash
+                ident.board_tag_str,
+                ident.od_schema_hash,
+                ext_profile_id=ident.ext_profile_id_str,
             )
         except op.OdProfileError:
             prof = None

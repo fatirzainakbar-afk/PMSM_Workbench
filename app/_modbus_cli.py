@@ -704,7 +704,6 @@ def _cmd_dump_zone(
 ) -> None:
     emit(f"\n  ── {title} ──")
     sensor_cfg_regs = (
-        REG_POS_BASE,
         REG_SENSOR_OFFSET,
         REG_SENSOR_INVERT,
         REG_HALL_CW_SEQ,
@@ -748,7 +747,7 @@ def _print_interactive_help() -> None:
     div [1..20]                    无参读分频; 带参设置遥测分频 (0x011C)
     udq <ud_pu> <uq_pu>            单帧 0x10 原子写 Ud + Uq + SyncToken=1 (如: udq 0.2 0.05)
     idq <id_pu> <iq_pu>            写 Id + Iq (0x10) 并触发 SyncToken=1 (如: idq 0.2 0.05)
-    pos <ticks> [abs|short|base]   写位置目标 (可选同时切定位模式)
+    pos <ticks>                    写位置目标连续机械角 (0x010A, Ticks)
 
   系统维护 (0x011E SYS_CMD, 魔数保护):
     save | nvm                     触发异步 NVM 存盘并轮询 0xFE20 确认落盘 (0xA55A0001)
@@ -1000,20 +999,12 @@ def run_interactive(client: Any) -> None:
                 elif not show_raw:
                     print(f"  ❌ 写 SyncToken 失败: {resp2}")
 
-            # ── 位置目标与定位模式 ──
+            # ── 位置目标 ──
             elif cmd == "pos":
-                if len(parts) < 2:
-                    print("  ❌ 用法: pos <ticks> [abs|short|base|0|1|2]")
+                if len(parts) != 2:
+                    print("  ❌ 用法: pos <ticks>")
                     continue
                 ticks = int(parts[1], 0)
-                if len(parts) >= 3:
-                    pm_tok = parts[2].lower()
-                    pm = POS_MODE_ALIASES[pm_tok] if pm_tok in POS_MODE_ALIASES else parse_uint(pm_tok)
-                    ok_m, resp_m = tx_write_u16(client, REG_POS_MODE, pm, show_raw=show_raw)
-                    if not ok_m:
-                        if not show_raw:
-                            print(f"  ❌ 写定位模式失败: {resp_m}")
-                        continue
                 ok_p, resp_p = tx_write_u32(client, REG_POS_TARGET, ticks, show_raw=show_raw)
                 if ok_p:
                     print(f"  ✅ POS_TARGET ← {ticks} Ticks ({(ticks & 0xFFFF) * 360.0 / 65536.0:.2f}°)")

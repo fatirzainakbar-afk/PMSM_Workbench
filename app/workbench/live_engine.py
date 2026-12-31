@@ -450,7 +450,7 @@ class LiveTelemetryEngine:
             return
         if self.protocol == "bin32":
             schema = self._resolve_schema(self.schema_id) or tp.STANDARD_TELEM_SCHEMAS[16]
-            if schema.flags_layout == "hall_v1":
+            if schema.flags_layout in tp.HALL_FLAGS_LAYOUTS:
                 flag_names = ["main_state", "hall_raw", "new_edge"]
                 flag_units = ["state", "code", "bit"]
             else:
@@ -1008,7 +1008,11 @@ class LiveTelemetryEngine:
                 f.convert_array(arr[f.name], fs_foc_hz=fs_foc).astype(np.float32, copy=False)
                 for f in schema.fields
             ]
-            if schema.flags_layout == "hall_v1":
+            if schema.flags_layout == "hall_v2":
+                ch_arrays.append((flags & 0x0F).astype(np.float32))
+                ch_arrays.append(((flags >> 4) & 0x07).astype(np.float32))
+                ch_arrays.append(((flags >> 7) & 0x01).astype(np.float32))
+            elif schema.flags_layout == "hall_v1":
                 ch_arrays.append((flags & 0x07).astype(np.float32))
                 ch_arrays.append(((flags >> 3) & 0x07).astype(np.float32))
                 ch_arrays.append(((flags >> 6) & 0x01).astype(np.float32))

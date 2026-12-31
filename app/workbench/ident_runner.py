@@ -1137,7 +1137,14 @@ class ParamIdentRunner:
                                     clear_ring=False,
                                 )
                             else:
-                                self._telem.cancel_reconfig()
+                                self._telem.configure_stream(
+                                    protocol="off",
+                                    schema_id=0,
+                                    div=orig_div,
+                                    clear_ring=False,
+                                )
+                                if getattr(self._telem, "_reconfig_active", False):
+                                    self._telem.cancel_reconfig()
             except Exception:
                 pass
             finally:

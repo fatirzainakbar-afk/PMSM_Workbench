@@ -837,7 +837,7 @@ class ModbusCliWidget(QWidget):
                     )
                     lines = [
                         f"板卡铭牌   : {ident.board_tag_str} | App {ident.fw_ver_str} | Core {ident.core_ver_str} | Proto {ident.proto_ver_str} | UID={ident.uid32_hex}",
-                        f"FOC / 电机 : {ident.foc_freq_hz} Hz | 极对数={ident.pole_pairs} | 转速基准={ident.spd_base_rpm} rpm",
+                        f"FOC / 外环 : {ident.foc_freq_hz} / {ident.outer_freq_hz} Hz | 极对数={ident.pole_pairs} | 转速基准={ident.spd_base_rpm} rpm",
                         f"转速窗     : [{ident.spd_min_pu:.3f}, {ident.spd_max_pu:.3f}] PU",
                         f"传感器     : {mt.SENSOR_TYPE_NAMES.get(ident.sensor_type, str(ident.sensor_type))} | 掩码 {mt.format_sensor_cap_mask(ident.sensor_mask)}",
                         f"调节器架构 : {mt.format_reg_types(ident.reg_types_raw)}",

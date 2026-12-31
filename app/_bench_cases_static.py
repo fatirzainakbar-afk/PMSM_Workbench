@@ -133,11 +133,11 @@ class BenchStaticCasesMixin:
             expect_exc("读未映射 0x0400", ok, exc, 0x02)
         ok, _, exc, _ = self.mb.read_u32(0xFDFE)
         expect_exc("读未映射 0xFDFE", ok, exc, 0x02)
-        if mt.REG_POS_MODE not in self.od_entries:
-            ok, _, exc, _ = self.mb.read_u32(mt.REG_POS_MODE)
+        if 0x010C not in self.od_entries:
+            ok, _, exc, _ = self.mb.read_u32(0x010C)
             expect_exc("读已移除 0x010C", ok, exc, 0x02)
-        if mt.REG_POS_BASE not in self.od_entries:
-            ok, _, exc, _ = self.mb.read_u32(mt.REG_POS_BASE)
+        if 0x0214 not in self.od_entries:
+            ok, _, exc, _ = self.mb.read_u32(0x0214)
             expect_exc("读已移除 0x0214", ok, exc, 0x02)
         if 0x021C not in self.od_entries:
             ok, _, exc, _ = self.mb.read_u32(0x021C)
@@ -299,7 +299,8 @@ class BenchStaticCasesMixin:
                     if not ok_q or q_val != 1:
                         return "FAIL", f"修改非传感参数 0x{addr:04X} 后 QUIESCENT 变为 {q_val}"
         finally:
-            for addr, orig, _, _ in edits:
+            # 逆序还原：保证 ABS 传感器先恢复 SENSOR_INVERT (0x0218) 再恢复 SENSOR_OFFSET (0x0216)，闭环重立 ABSOLUTE 对齐态
+            for addr, orig, _, _ in reversed(edits):
                 ok_bw, _, _ = self.mb.write_u32(addr, orig)
                 if ok_bw:
                     self.dirty_regs.discard(addr)

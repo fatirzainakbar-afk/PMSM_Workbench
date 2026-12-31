@@ -337,6 +337,8 @@ class ModbusService:
         stop_ok = not requires_motion
         restored = False
         link_alive = False
+        restored_tg: int | None = None
+        restored_td: int | None = None
         eff_kind = err_kind
         eff_exc = exc_code
 
@@ -378,16 +380,45 @@ class ModbusService:
                             restored_any = restored_any or ok_s
                         td = restore_entry.get("telem_div")
                         if td is not None and allow_telem:
-                            drv.write_u32(mt.REG_TELEM_DIV, int(td), retries=1, probe_alive=False)
+                            ok_d, _, _ = drv.write_u32(mt.REG_TELEM_DIV, int(td), retries=1, probe_alive=False)
+                            if ok_d:
+                                restored_td = int(td)
                         tg = restore_entry.get("telem_group", 0)
                         if tg is not None and allow_telem:
                             ok_g, _, _ = drv.write_u32(mt.REG_TELEM_GROUP, int(tg), retries=1, probe_alive=False)
                             restored_any = restored_any or ok_g
+                            if ok_g:
+                                restored_tg = int(tg)
                     elif allow_telem:
                         ok_g, _, _ = drv.write_u32(mt.REG_TELEM_GROUP, 0, retries=1, probe_alive=False)
                         restored_any = restored_any or ok_g
+                        if ok_g:
+                            restored_tg = 0
                     restored = restored_any
             self.experiment_active = False
+
+        # 3b. 同步本地遥测引擎协议与板卡回滚结果，杜绝 0x0106=0 后残留 bin32 导致顶栏绿色 0 Hz
+        if telem is not None and restored_tg is not None:
+            try:
+                if restored_tg == 0:
+                    if hasattr(telem, "flush_rx"):
+                        telem.flush_rx()
+                    if hasattr(telem, "configure_stream"):
+                        telem.configure_stream(
+                            protocol="off",
+                            schema_id=0,
+                            div=(int(restored_td) if (restored_td is not None and restored_td >= 1) else None),
+                            clear_ring=False,
+                        )
+                elif restored_tg > 0:
+                    if hasattr(telem, "configure_stream"):
+                        telem.configure_stream(
+                            schema_id=int(restored_tg),
+                            div=(int(restored_td) if (restored_td is not None and restored_td >= 1) else None),
+                            clear_ring=False,
+                        )
+            except Exception:
+                pass
 
         # 4. 精确分类诊断并触发失联断口联动
         low_msg = error_msg.lower()
