@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PMSM SDK V3 — L0 协议真源模块 (OD 寄存器表 / 编解码 / 格式化 / 跨平台串口扫描)
+PMSM SDK — L0 协议真源模块 (OD 寄存器表 / 编解码 / 格式化 / 跨平台串口扫描)
 =============================================================================
 纯无状态协议底座，严禁依赖 PySide6 / pyqtgraph / pymodbus / _bench_comm（彻底无循环导入）。
 交互控制台与逐帧诊断/压测入口位于 `_modbus_cli.py`。
@@ -72,7 +72,7 @@ REG_IQ_SHADOW    = 0x0110
 REG_UD_SHADOW    = 0x0112
 REG_UQ_SHADOW    = 0x0114
 REG_SYNC_TOKEN   = 0x0116
-REG_VF_STEP      = 0x0118  # V3
+REG_OPEN_STEP      = 0x0118  # V3
 REG_STOP_MODE    = 0x011A  # V3
 REG_TELEM_DIV    = 0x011C  # V3 (高频遥测采样分频 1..20)
 REG_SYS_CMD      = 0x011E  # V3.1 WO U32: 带魔数系统维护命令
@@ -92,6 +92,7 @@ REG_SPD_DEC_STEP    = 0x020C
 REG_IQ_PULL_LIM     = 0x020E
 REG_IQ_REGEN_LIM    = 0x0210
 REG_ZERO_SPD_THD    = 0x0212
+REG_OPEN_ACC        = 0x0214  # 开环旋转电角频率加减速斜率 (PU/s, 0=关闭斜坡)
 REG_SENSOR_OFFSET   = 0x0216  # V3 (仅 ABS 可写存盘)
 REG_SENSOR_INVERT   = 0x0218  # V3 (仅 ABZ/ABS，RAM 在线标定，不存 NVM)
 REG_HALL_CW_SEQ     = 0x021A  # V3 (仅 HALL，RAM 在线标定，不存 NVM)
@@ -230,7 +231,7 @@ OD_REGS: tuple[RegMeta, ...] = (
     # Zone 1: 控制与给定 (RW/WO)
     RegMeta(REG_RUN_CMD,      "RUN_CMD",      1, "BOOL",    "RW", "运行使能 (0=停, 1=启)"),
     RegMeta(REG_FAULT_CLR,    "FAULT_CLR",    1, "U32",     "WO", "故障复位命令 (写1触发)"),
-    RegMeta(REG_CTRL_MODE,    "CTRL_MODE",    1, "MODE",    "RW", "控制模式 (0=IDLE..6=LOCK_AXIS)"),
+    RegMeta(REG_CTRL_MODE,    "CTRL_MODE",    1, "MODE",    "RW", "控制模式 (0=IDLE..7=POSITION)"),
     RegMeta(REG_TELEM_GROUP,  "TELEM_GROUP",  1, "TELEM",   "RW", "高频遥测分组 (0=关, 1..5=标准JF, 8..15=板级JF, 16..17=标准BIN32, 32..63=板级BIN32)"),
     RegMeta(REG_SPD_TARGET,   "SPD_TARGET",   1, "Q16",     "RW", "速度环目标给定 (PU, [-1, 1])"),
     RegMeta(REG_POS_TARGET,   "POS_TARGET",   1, "S32",     "RW", "位置环目标给定 (Ticks)"),
@@ -239,7 +240,7 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_UD_SHADOW,    "UD_SHADOW",    1, "Q16",     "RW", "直轴电压影子给定 (PU, [-1, 1])"),
     RegMeta(REG_UQ_SHADOW,    "UQ_SHADOW",    1, "Q16",     "RW", "交轴电压影子给定 (PU, [-1, 1])"),
     RegMeta(REG_SYNC_TOKEN,   "SYNC_TOKEN",   1, "U32",     "WO", "矢量同步提交令牌 (写1原子生效)"),
-    RegMeta(REG_VF_STEP,      "VF_STEP",      1, "Q16",     "RW", "开环 V/F 有符号单拍电角增量 (V3)"),
+    RegMeta(REG_OPEN_STEP,    "OPEN_STEP",    1, "Q16",     "RW", "开环旋转模式 (OPEN_VOLT/OPEN_CURR) 有符号单拍电角增量"),
     RegMeta(REG_STOP_MODE,    "STOP_MODE",    1, "STOPMODE","RW", "停机策略 (0=FREE, 1=BRAKE, V3)"),
     RegMeta(REG_TELEM_DIV,    "TELEM_DIV",    1, "U32",     "RW", "高频遥测采样分频 (1..20, 1=全速 FOC)"),
     RegMeta(REG_SYS_CMD,      "SYS_CMD",      1, "U32",     "WO", "系统维护命令 (0xA55A0001=存盘, 0xA55A0002=复位, 0xA55Bxxxx=ABS零点)"),
@@ -254,6 +255,7 @@ OD_REGS: tuple[RegMeta, ...] = (
     RegMeta(REG_IQ_PULL_LIM,  "IQ_PULL_LIM",  2, "Q16",     "RW", "牵引最大电流限幅 (PU)"),
     RegMeta(REG_IQ_REGEN_LIM, "IQ_REGEN_LIM", 2, "Q16",     "RW", "回馈最大电流限幅 (PU)"),
     RegMeta(REG_ZERO_SPD_THD, "ZERO_SPD_THD", 2, "Q16",     "RW", "零速死区判定阈值 (PU)"),
+    RegMeta(REG_OPEN_ACC,     "OPEN_ACC",     2, "Q16",     "RW", "开环旋转虚拟电角频率加减速斜率 (PU/s, 0=关闭斜坡)"),
     RegMeta(REG_SENSOR_OFFSET,   "SENSOR_OFFSET",   2, "ANGLE",   "RW", "ABS 电角度零偏 (0..65535 Ticks; 仅 ABS 可写存盘, V3)"),
     RegMeta(REG_SENSOR_INVERT,   "SENSOR_INVERT",   2, "BOOL",    "RW", "ABZ/ABS 方向取反 (0/1; 仅 ABZ/ABS, RAM 在线标定, 不存 NVM)"),
     RegMeta(REG_HALL_CW_SEQ,     "HALL_CW_SEQ",     2, "HALLSEQ", "RW", "Hall 6 扇区正转表 (0x00s0s1s2s3s4s5; 仅 HALL, RAM 标定, 不存 NVM)"),
@@ -307,24 +309,35 @@ REG_BY_NAME: dict[str, RegMeta] = {r.name.lower(): r for r in OD_REGS}
 
 MAIN_STATE_NAMES: dict[int, str] = tp.MAIN_STATE_NAMES
 
+CTRL_MODE_IDLE      = 0
+CTRL_MODE_LOCK_AXIS = 1
+CTRL_MODE_OPEN_VOLT = 2
+CTRL_MODE_OPEN_CURR = 3
+CTRL_MODE_VOLTAGE   = 4
+CTRL_MODE_TORQUE    = 5
+CTRL_MODE_VELOCITY  = 6
+CTRL_MODE_POSITION  = 7
+
 CTRL_MODE_NAMES: dict[int, str] = {
-    0: "IDLE",
-    1: "TORQUE",
-    2: "VELOCITY",
-    3: "POSITION",
-    4: "VOLTAGE",
-    5: "OPEN_VF",
-    6: "LOCK_AXIS",
+    CTRL_MODE_IDLE:      "IDLE",
+    CTRL_MODE_LOCK_AXIS: "LOCK_AXIS",
+    CTRL_MODE_OPEN_VOLT: "OPEN_VOLT",
+    CTRL_MODE_OPEN_CURR: "OPEN_CURR",
+    CTRL_MODE_VOLTAGE:   "VOLTAGE",
+    CTRL_MODE_TORQUE:    "TORQUE",
+    CTRL_MODE_VELOCITY:  "VELOCITY",
+    CTRL_MODE_POSITION:  "POSITION",
 }
 
 CTRL_MODE_ALIASES: dict[str, int] = {
-    "idle": 0,
-    "trq": 1, "torque": 1,
-    "vel": 2, "spd": 2, "velocity": 2,
-    "pos": 3, "position": 3,
-    "volt": 4, "voltage": 4,
-    "vf": 5, "openvf": 5, "open_vf": 5,
-    "lock": 6, "lock_axis": 6,
+    "idle": CTRL_MODE_IDLE,
+    "lock": CTRL_MODE_LOCK_AXIS, "lock_axis": CTRL_MODE_LOCK_AXIS,
+    "open": CTRL_MODE_OPEN_VOLT, "openvolt": CTRL_MODE_OPEN_VOLT, "open_volt": CTRL_MODE_OPEN_VOLT,
+    "if": CTRL_MODE_OPEN_CURR, "opencurr": CTRL_MODE_OPEN_CURR, "open_curr": CTRL_MODE_OPEN_CURR,
+    "volt": CTRL_MODE_VOLTAGE, "voltage": CTRL_MODE_VOLTAGE,
+    "trq": CTRL_MODE_TORQUE, "torque": CTRL_MODE_TORQUE,
+    "vel": CTRL_MODE_VELOCITY, "spd": CTRL_MODE_VELOCITY, "velocity": CTRL_MODE_VELOCITY,
+    "pos": CTRL_MODE_POSITION, "position": CTRL_MODE_POSITION,
 }
 
 TELEM_GROUP_NAMES: dict[int, str] = {
@@ -375,12 +388,13 @@ CAP_BIT_NAMES: dict[int, str] = {
     9:  "FBK_MECH_ABS",
     10: "FBK_SPD_DIRECT",
     16: "MODE_IDLE",
-    17: "MODE_OPEN_VF",
-    18: "MODE_LOCK_AXIS",
-    19: "MODE_VOLTAGE",
-    20: "MODE_TORQUE",
-    21: "MODE_VELOCITY",
-    22: "MODE_POSITION",
+    17: "MODE_LOCK_AXIS",
+    18: "MODE_OPEN_VOLT",
+    19: "MODE_OPEN_CURR",
+    20: "MODE_VOLTAGE",
+    21: "MODE_TORQUE",
+    22: "MODE_VELOCITY",
+    23: "MODE_POSITION",
     24: "FEAT_OFFSET_CALIB",
     25: "FEAT_SW_OC",
     26: "FEAT_SW_STALL",
@@ -397,6 +411,8 @@ STATUS_BIT_NAMES: dict[int, str] = {
     6:  "SAFE_LOCKED",
     7:  "QUIESCENT",
     8:  "OFFSET_VALID",
+    9:  "ALIGN_ROUGH",
+    10: "ALIGN_ABS",
     16: "WARN_OC",
     17: "WARN_OT",
     18: "WARN_UV",

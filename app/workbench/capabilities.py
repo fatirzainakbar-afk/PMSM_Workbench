@@ -185,8 +185,17 @@ def resolve_session_capabilities(
         supported_modes = tuple(
             k for k in all_modes if bool(eff_ident.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + k)))
         )
-        fw_has_vel_mode = 2 in supported_modes
-        fw_has_vector_ctrl = (1 in supported_modes) or (4 in supported_modes)  # TORQUE or VOLTAGE
+        fw_has_vel_mode = mt.CTRL_MODE_VELOCITY in supported_modes
+        fw_has_vector_ctrl = any(
+            m in supported_modes
+            for m in (
+                mt.CTRL_MODE_LOCK_AXIS,
+                mt.CTRL_MODE_OPEN_VOLT,
+                mt.CTRL_MODE_OPEN_CURR,
+                mt.CTRL_MODE_VOLTAGE,
+                mt.CTRL_MODE_TORQUE,
+            )
+        )
     else:
         fw_has_phase_cur = True
         fw_has_temp = True

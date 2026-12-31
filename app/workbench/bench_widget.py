@@ -66,7 +66,7 @@ from workbench.ui_utils import (  # noqa: E402
 _PRESET_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("static", "static — 纯静态协议/基线/压测自检（零发波，~4 s）", "static"),
     ("dryrun", "dryrun — 全套无发波验收（静态 + 手盘/NTC/刹车 + NVM）", "static -> passive -> nvm"),
-    ("commission", "commission — 新板/新电机极性核验与传感器标定（输出 .h 宏）", "calib -> torque"),
+    ("commission", "commission — 新板/新电机纯开环极性核验与传感器标定（输出 .h 宏，0U 可跑）", "calib"),
     ("full", "full — 完整台架分级验收（静态 → 无发波 → NVM → 开环 → 闭环）", "static -> passive -> nvm -> openloop -> closedloop"),
     ("drive", "drive — 驱动全链路复测（开环认证 → 双向转矩 → 速度/位置闭环）", "openloop -> closedloop"),
     ("fault", "fault — 外部故障注入与冷却复位监听（无发波）", "fault"),
@@ -175,9 +175,15 @@ class _BenchSuitePane(QWidget):
     sig_prompt_req = Signal(str, object, object, bool)
     sig_run_done = Signal(bool, str)
 
-    def __init__(self, modbus: ModbusService, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        modbus: ModbusService,
+        telem: LiveTelemetryEngine | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._modbus = modbus
+        self._telem = telem
         self._cmd_linked = False
         self._ident: bc.SysIdentity | None = None
         self._manual_pp_board_key: tuple[int, int] | None = None
@@ -445,7 +451,27 @@ class _BenchSuitePane(QWidget):
             hl.addWidget(sp)
             play.addWidget(w)
 
+        self.cb_open_drive = QComboBox()
+        self.cb_open_drive.addItem("自动 (优先 I/F OPEN_CURR)", "auto")
+        self.cb_open_drive.addItem("OPEN_CURR (I/F 恒流强拖)", "curr")
+        self.cb_open_drive.addItem("OPEN_VOLT (开环旋转电压)", "volt")
+        self.cb_open_drive.setToolTip(
+            "auto: 先以 0.25 s 静止 OPEN_CURR 验稳电流内环，通过则启用 I/F 恒流强拖；否则自动回退 OPEN_VOLT (U_safe)"
+        )
+        w_drv = QWidget()
+        hl_drv = QHBoxLayout(w_drv)
+        hl_drv.setContentsMargins(0, 0, 0, 0)
+        hl_drv.setSpacing(4)
+        hl_drv.addWidget(QLabel("开环驱动:"))
+        hl_drv.addWidget(self.cb_open_drive)
+        play.addWidget(w_drv)
+
+        self.sp_i_drag = _dspin(0.02, 0.25, 0.06, 0.01)
+        self.sp_i_drag.setToolTip("O01 自适应探压目标电流 & OPEN_CURR (I/F) 强拖 D 轴电流 (PU)")
+        _add_p_pair("强拖/探流 I_drag(PU):", self.sp_i_drag)
+
         self.sp_u_open = _dspin(0.02, 0.25, 0.08, 0.01)
+        self.sp_u_open.setToolTip("OPEN_VOLT 回退初值 / 无电流板开环电压 (有相电流时 O01 将自动按 I_drag 探得 U_safe)")
         _add_p_pair("开环电压 U_open(PU):", self.sp_u_open)
 
         self.sp_iq_test = _dspin(0.005, 0.20, 0.015, 0.005)
@@ -673,6 +699,8 @@ class _BenchSuitePane(QWidget):
 
         args = bs.make_default_args(
             u_open=self.sp_u_open.value(),
+            i_drag=self.sp_i_drag.value(),
+            open_drive=str(self.cb_open_drive.currentData() or "auto"),
             iq_test=self.sp_iq_test.value(),
             vel_pu=self.sp_vel_pu.value(),
             pole_pairs=pp_val,
@@ -704,9 +732,12 @@ class _BenchSuitePane(QWidget):
         adapter = _QtBenchUIAdapter(self)
         self._adapter = adapter
 
+        has_data = self._telem is not None and self._telem.is_connected()
+        mode_txt = "CMD + DATA 遥测模式 (支持纯开环扫沿)" if has_data else "单口 CMD 模式"
+        self.lbl_mode_hint.setText(mode_txt)
         if auto_prepended:
             self._on_log_text("[门禁] 检测到闭环分组，已自动前置 L3 开环只读认证 (openloop)。\n")
-        self._on_log_text(f"=== 台架验收启动 (默认单口 CMD 模式): {chain_txt} ===\n")
+        self._on_log_text(f"=== 台架验收启动 ({mode_txt}): {chain_txt} ===\n")
         self.sig_status.emit(f"⏳ 台架验收运行中: {chain_txt}")
 
         def _worker() -> None:
@@ -715,7 +746,7 @@ class _BenchSuitePane(QWidget):
             runner: Any = None
             try:
                 with ThreadStdoutRouter.capture(lambda s: self.sig_log.emit(s)):
-                    runner = bs.BenchRunner(drv, None, args, ui=adapter)
+                    runner = bs.BenchRunner(drv, None, args, ui=adapter, telem=self._telem)
                     ok_snap, msg_snap = runner.capture_snapshot()
                     if not ok_snap:
                         print(f"[FAIL] 入口快照失败: {msg_snap}")
@@ -967,7 +998,7 @@ class BenchWidget(QWidget):
         root.setSpacing(4)
 
         self.sub_tabs = QTabWidget()
-        self.suite_pane = _BenchSuitePane(modbus, self)
+        self.suite_pane = _BenchSuitePane(modbus, telem, self)
         self.ident_pane = ParamIdentWidget(modbus, telem, self)
 
         self.sub_tabs.addTab(self.suite_pane, "台架标定与验收")

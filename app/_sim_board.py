@@ -96,7 +96,15 @@ def _pack_tag4(tag: str) -> int:
 
 def _all_modes_mask() -> int:
     m = 0
-    for mode_id in (0, 1, 2, 4, 5, 6):  # IDLE, TORQUE, VELOCITY, VOLTAGE, OPEN_VF, LOCK_AXIS
+    for mode_id in (
+        mt.CTRL_MODE_IDLE,
+        mt.CTRL_MODE_LOCK_AXIS,
+        mt.CTRL_MODE_OPEN_VOLT,
+        mt.CTRL_MODE_OPEN_CURR,
+        mt.CTRL_MODE_VOLTAGE,
+        mt.CTRL_MODE_TORQUE,
+        mt.CTRL_MODE_VELOCITY,
+    ):
         m |= 1 << (_CAP_MODE_BASE_SHIFT + mode_id)
     return m
 
@@ -184,7 +192,7 @@ def build_profile_spec(name: str, board_tag_override: str | None = None) -> SimP
             core_ver=0x00000000,
             uid32=0x51A00003,
             chan_caps=mt.CHAN_CAP_CMD_MODBUS,
-            motor_caps=(1 << (_CAP_MODE_BASE_SHIFT + 2)),  # 仅 MODE_VELOCITY
+            motor_caps=(1 << (_CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_VELOCITY)),  # 仅 MODE_VELOCITY
             sensor_type=mt.SENSOR_HALL,
             foc_freq_hz=2000,
             pole_pairs=7,
@@ -309,7 +317,7 @@ class VirtualPMSMBoard:
             mt.REG_SYS_FAULT_AUX: 0,
         }
         self.run_cmd: int = 0
-        self.ctrl_mode: int = 2      # VELOCITY
+        self.ctrl_mode: int = mt.CTRL_MODE_VELOCITY
         self.telem_group: int = 0
         self.telem_div: int = 1
         self.stop_mode: int = 0      # FREE
@@ -323,7 +331,7 @@ class VirtualPMSMBoard:
         self.iq_ref_pu: float = 0.0
         self.ud_ref_pu: float = 0.0
         self.uq_ref_pu: float = 0.0
-        self.vf_step_pu: float = 0.002
+        self.open_step_pu: float = 0.002
 
         # 物理量反馈
         self.spd_pu: float = 0.0
@@ -365,7 +373,14 @@ class VirtualPMSMBoard:
     def _has_vector(self) -> bool:
         if self.spec.motor_caps == 0:
             return True
-        return bool(self.spec.motor_caps & ((1 << (_CAP_MODE_BASE_SHIFT + 1)) | (1 << (_CAP_MODE_BASE_SHIFT + 4))))
+        vec_mask = (
+            (1 << (_CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_LOCK_AXIS))
+            | (1 << (_CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_OPEN_VOLT))
+            | (1 << (_CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_OPEN_CURR))
+            | (1 << (_CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_VOLTAGE))
+            | (1 << (_CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_TORQUE))
+        )
+        return bool(self.spec.motor_caps & vec_mask)
 
     def _init_user_od(self) -> None:
         if self.od_profile is None:
@@ -389,6 +404,7 @@ class VirtualPMSMBoard:
             mt.REG_IQ_PULL_LIM: int(0.60 * 65536),
             mt.REG_IQ_REGEN_LIM: int(0.50 * 65536),
             mt.REG_ZERO_SPD_THD: int(0.01 * 65536),
+            mt.REG_OPEN_ACC: int(0.50 * 65536),
             mt.REG_HALL_CW_SEQ: 0x00132645,
             mt.REG_SPD_PI_KP: int(10.0 * 65536),
             mt.REG_SPD_PI_KI: int(1.5 * 65536),
@@ -535,7 +551,7 @@ class VirtualPMSMBoard:
                 self.quiescent = 0
                 self._emit_log(f"[I][FSM] READY -> RUN (mode={mt.CTRL_MODE_NAMES.get(self.ctrl_mode, self.ctrl_mode)})")
             self.quiescent = 0
-            if self.ctrl_mode == 2:  # VELOCITY
+            if self.ctrl_mode == mt.CTRL_MODE_VELOCITY:
                 acc_pu_s = max(0.2, self.user_regs.get(mt.REG_SPD_ACC_STEP, int(1.5 * 65536)) / 65536.0)
                 dec_pu_s = max(0.2, self.user_regs.get(mt.REG_SPD_DEC_STEP, int(2.0 * 65536)) / 65536.0)
                 err = self.spd_target_pu - self.spd_pu
@@ -556,14 +572,14 @@ class VirtualPMSMBoard:
                 self.id_fbk_pu += alpha_c * (self.id_ref_pu - self.id_fbk_pu)
                 self.uq_ref_pu = max(-0.95, min(0.95, 0.72 * self.spd_pu + 0.25 * self.iq_fbk_pu))
                 self.ud_ref_pu = -0.05 * self.spd_pu * self.iq_fbk_pu
-            elif self.ctrl_mode == 1:  # TORQUE
+            elif self.ctrl_mode == mt.CTRL_MODE_TORQUE:
                 alpha_c = 1.0 - math.exp(-dt / 0.004)
                 self.iq_fbk_pu += alpha_c * (self.iq_ref_pu - self.iq_fbk_pu)
                 self.id_fbk_pu += alpha_c * (self.id_ref_pu - self.id_fbk_pu)
                 self.spd_pu = max(-1.8, min(1.8, self.spd_pu + (self.iq_fbk_pu - 0.15 * self.spd_pu) * dt * 2.0))
                 self.spd_obs_pu = self.spd_pu
                 self.uq_ref_pu = max(-0.95, min(0.95, 0.7 * self.spd_pu + 0.25 * self.iq_fbk_pu))
-            elif self.ctrl_mode == 4:  # VOLTAGE
+            elif self.ctrl_mode == mt.CTRL_MODE_VOLTAGE:
                 rs_sim, flux_sim, vd_sim = 1.45, 0.60, 0.020
                 tm_sim, b_sim, tc_sim = 0.085, 0.055, 0.008
                 alpha_d = math.exp(-dt / 0.012)
@@ -577,12 +593,27 @@ class VirtualPMSMBoard:
                 tf_pu = b_sim * self.spd_pu + (math.copysign(tc_sim, self.spd_pu) if abs(self.spd_pu) > 1e-4 else 0.0)
                 self.spd_pu = max(-1.8, min(1.8, self.spd_pu + ((te_pu - tf_pu) / tm_sim) * dt))
                 self.spd_obs_pu = self.spd_pu
-            elif self.ctrl_mode == 5:  # OPEN_VF
-                self.spd_pu = max(-1.8, min(1.8, self.vf_step_pu * 25.0))
+            elif self.ctrl_mode == mt.CTRL_MODE_OPEN_CURR:
+                alpha_c = 1.0 - math.exp(-dt / 0.004)
+                self.id_fbk_pu += alpha_c * (self.id_ref_pu - self.id_fbk_pu)
+                self.iq_fbk_pu += alpha_c * (self.iq_ref_pu - self.iq_fbk_pu)
+                tgt_spd = max(-1.8, min(1.8, self.open_step_pu * 25.0))
+                open_acc = max(0.0, self.user_regs.get(mt.REG_OPEN_ACC, int(0.5 * 65536)) / 65536.0)
+                if open_acc > 0.0:
+                    err_s = tgt_spd - self.spd_pu
+                    step_s = open_acc * dt
+                    self.spd_pu = tgt_spd if abs(err_s) <= step_s else (self.spd_pu + math.copysign(step_s, err_s))
+                else:
+                    self.spd_pu = tgt_spd
+                self.spd_obs_pu = self.spd_pu
+                self.ud_ref_pu = max(-0.95, min(0.95, 1.45 * self.id_fbk_pu))
+                self.uq_ref_pu = max(-0.95, min(0.95, 0.60 * self.spd_pu + 1.45 * self.iq_fbk_pu))
+            elif self.ctrl_mode == mt.CTRL_MODE_OPEN_VOLT:
+                self.spd_pu = max(-1.8, min(1.8, self.open_step_pu * 25.0))
                 self.spd_obs_pu = self.spd_pu
                 self.iq_fbk_pu = 0.12
                 self.id_fbk_pu = 0.04
-            elif self.ctrl_mode == 6:  # LOCK_AXIS
+            elif self.ctrl_mode == mt.CTRL_MODE_LOCK_AXIS:
                 self.spd_pu = 0.0
                 self.spd_obs_pu = 0.0
                 self.elec_angle_ticks = 0.0
@@ -761,7 +792,7 @@ class VirtualPMSMBoard:
                 mt.REG_IQ_SHADOW: int(round(self.iq_shadow_pu * 65536.0)),
                 mt.REG_UD_SHADOW: int(round(self.ud_shadow_pu * 65536.0)),
                 mt.REG_UQ_SHADOW: int(round(self.uq_shadow_pu * 65536.0)),
-                mt.REG_VF_STEP: int(round(self.vf_step_pu * 65536.0)),
+                mt.REG_OPEN_STEP: int(round(self.open_step_pu * 65536.0)),
                 mt.REG_STOP_MODE: self.stop_mode,
                 mt.REG_TELEM_DIV: self.telem_div,
             }
@@ -853,8 +884,8 @@ class VirtualPMSMBoard:
                     self.ud_ref_pu = self.ud_shadow_pu
                     self.uq_ref_pu = self.uq_shadow_pu
                 return _EXC_OK
-            if addr == mt.REG_VF_STEP:
-                self.vf_step_pu = sval / 65536.0
+            if addr == mt.REG_OPEN_STEP:
+                self.open_step_pu = sval / 65536.0
                 return _EXC_OK
             if addr == mt.REG_STOP_MODE:
                 if not self._has_brake():

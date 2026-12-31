@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PMSM SDK V3 — 台架验收运行框架、安全快照与 GUI 适配器底座
+PMSM SDK — 台架验收运行框架、安全快照与 GUI 适配器底座
 ===================================================================
 承载 CertState、BenchUIAdapter、make_default_args 以及 BenchRunnerBase
 （快照/还原、急停、上电安全窗、NVM/软复位辅助、预检与汇总报告）。
@@ -33,7 +33,7 @@ ATOMIC_GROUPS: tuple[str, ...] = ("static", "passive", "nvm", "openloop", "calib
 PRESET_EXPAND: dict[str, tuple[str, ...]] = {
     "static": ("static",),
     "dryrun": ("static", "passive", "nvm"),
-    "commission": ("calib", "torque"),
+    "commission": ("calib",),
     "full": ("static", "passive", "nvm", "openloop", "closedloop"),
     "drive": ("openloop", "closedloop"),
     "fault": ("fault",),
@@ -58,7 +58,7 @@ class CertState:
     base_ok: bool = False
     safety_cleared: bool = False
     cur_polarity_ok: bool = False
-    open_vf_ok: bool = False
+    open_volt_ok: bool = False
     commutation_ok: bool = False
     torque_ok: bool = False
     hw_gate_bypassed: bool = False
@@ -68,13 +68,18 @@ class CertState:
             return True
         if not self.base_ok:
             return False
-        need_cur = ((snap.caps & bc.CAP_HW_PHASE_CUR) != 0) and ((snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + 6))) != 0)
+        need_cur = ((snap.caps & bc.CAP_HW_PHASE_CUR) != 0) and (
+            (snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_LOCK_AXIS))) != 0
+        )
         if need_cur and not self.cur_polarity_ok:
             return False
         if snap.sensor_type == mt.SENSOR_NONE:
-            need_vf = (snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + 5))) != 0
-            return (not need_vf) or self.open_vf_ok
-        return self.open_vf_ok and self.commutation_ok
+            need_open_drag = (
+                (snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_OPEN_VOLT))) != 0
+                or (snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_OPEN_CURR))) != 0
+            )
+            return (not need_open_drag) or self.open_volt_ok
+        return self.open_volt_ok and self.commutation_ok
 
     def missing_hw_reasons(self, snap: bc.BoardSnapshot) -> list[str]:
         if self.hw_gate_bypassed:
@@ -82,16 +87,21 @@ class CertState:
         missing: list[str] = []
         if not self.base_ok:
             missing.append("基础握手/停机基线(L0)")
-        need_cur = ((snap.caps & bc.CAP_HW_PHASE_CUR) != 0) and ((snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + 6))) != 0)
+        need_cur = ((snap.caps & bc.CAP_HW_PHASE_CUR) != 0) and (
+            (snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_LOCK_AXIS))) != 0
+        )
         if need_cur and not self.cur_polarity_ok:
             missing.append("三相电流采样极性(O01)")
         if snap.sensor_type == mt.SENSOR_NONE:
-            need_vf = (snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + 5))) != 0
-            if need_vf and not self.open_vf_ok:
-                missing.append("OPEN_VF 开环验证(O02)")
+            need_open_drag = (
+                (snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_OPEN_VOLT))) != 0
+                or (snap.caps & (1 << (bc.CAP_MODE_BASE_SHIFT + mt.CTRL_MODE_OPEN_CURR))) != 0
+            )
+            if need_open_drag and not self.open_volt_ok:
+                missing.append("开环强拖验证(O02)")
         else:
-            if not self.open_vf_ok:
-                missing.append("OPEN_VF 传感接线与正向判别(O02)")
+            if not self.open_volt_ok:
+                missing.append("开环传感接线与正向判别(O02)")
             if not self.commutation_ok:
                 missing.append("换相对称/传感器标定(O03)")
         return missing
@@ -139,7 +149,9 @@ class BenchUIAdapter:
 def make_default_args(
     *,
     u_open: float = 0.08,
-    vf_step: float | None = None,
+    i_drag: float = 0.06,
+    open_drive: str = "auto",
+    open_step: float | None = None,
     iq_test: float = 0.015,
     vel_pu: float = 0.20,
     pole_pairs: int = 7,
@@ -150,7 +162,9 @@ def make_default_args(
     """构造供 GUI / 外部脚本直接实例化 BenchRunner 的标准参数对象。"""
     return argparse.Namespace(
         u_open=float(u_open),
-        vf_step=vf_step,
+        i_drag=float(i_drag),
+        open_drive=str(open_drive),
+        open_step=open_step,
         iq_test=float(iq_test),
         vel_pu=float(vel_pu),
         pole_pairs=int(pole_pairs),
@@ -173,11 +187,13 @@ class BenchRunnerBase:
         args: argparse.Namespace,
         *,
         ui: BenchUIAdapter | None = None,
+        telem: Any = None,
     ) -> None:
         self.mb = mb
         self.dbg = dbg
         self.args = args
         self.ui = ui
+        self.telem = telem
 
         self.snap: bc.BoardSnapshot | None = None
         self.sys_ident: bc.SysIdentity | None = None
@@ -186,6 +202,7 @@ class BenchRunnerBase:
         self.cert = CertState()
         self.dirty_regs: set[int] = set()
         self.calibrated_regs: dict[int, int] = {}
+        self.calibrated_hall_offset_ticks: int | None = None
         self.orig_sensor_regs: dict[int, int] = {}
         self.lock_touched = False
         self.nvm_flash_dirty = False
@@ -194,6 +211,8 @@ class BenchRunnerBase:
         # L3 跨步骤观测状态
         self.dir_sign: int | None = None
         self.measured_pole_ratio: float | None = None
+        self.probed_u_safe_pu: float | None = None
+        self.open_curr_verified: bool | None = None
         self.results: list[bc.CaseResult] = []
         self.calib_macros_text: str = ""
 
@@ -222,7 +241,7 @@ class BenchRunnerBase:
         ok_caps, caps_val, exc_caps, msg_caps = self.mb.read_u32(mt.REG_CAPS)
         if not ok_caps or caps_val is None:
             if exc_caps == 0x02:
-                return False, "目标缺少 0x0012 CAPS（非 SDK V3 固件），本工具仅支持 SDK V3"
+                return False, "目标缺少 0x0012 CAPS（非 PMSM SDK 固件），本工具仅支持 PMSM SDK"
             return False, f"无法读取 0x0012 CAPS: {msg_caps}"
 
         self.od_entries.clear()
@@ -280,7 +299,7 @@ class BenchRunnerBase:
             ctrl_mode=cm_val,
             stop_mode=self._read_opt(mt.REG_STOP_MODE),
             telem_group=self._read_opt(mt.REG_TELEM_GROUP),
-            vf_step=self._read_opt(mt.REG_VF_STEP),
+            open_step=self._read_opt(mt.REG_OPEN_STEP),
             pos_target=self._read_opt(mt.REG_POS_TARGET),
             domain2=domain2,
             domain3=domain3,
@@ -402,8 +421,8 @@ class BenchRunnerBase:
         orig_map[mt.REG_CTRL_MODE] = self.snap.ctrl_mode
         if self.snap.stop_mode is not None:
             orig_map[mt.REG_STOP_MODE] = self.snap.stop_mode
-        if self.snap.vf_step is not None:
-            orig_map[mt.REG_VF_STEP] = self.snap.vf_step
+        if self.snap.open_step is not None:
+            orig_map[mt.REG_OPEN_STEP] = self.snap.open_step
         if self.snap.pos_target is not None:
             orig_map[mt.REG_POS_TARGET] = self.snap.pos_target
         if self.snap.telem_group is not None:
@@ -938,6 +957,10 @@ class BenchRunnerBase:
                 line = f"#define PRESET_HALL_CW_SEQ            {{ {c_arr} }}"
                 macro_lines.append(line)
                 print(f"    {line}")
+            if self.calibrated_hall_offset_ticks is not None:
+                line_off = f"#define PRESET_HALL_ELEC_OFFSET_TICKS ({self.calibrated_hall_offset_ticks}U)"
+                macro_lines.append(line_off)
+                print(f"    {line_off}")
         if mt.REG_SENSOR_INVERT in self.calibrated_regs:
             inv = self.calibrated_regs[mt.REG_SENSOR_INVERT]
             macro = "PRESET_ABZ_INVERT_DIR" if self.snap.sensor_type == mt.SENSOR_ABZ else "PRESET_ABS_INVERT_DIR"
@@ -949,6 +972,10 @@ class BenchRunnerBase:
             line = f"#define PRESET_ABS_ELEC_OFFSET_TICKS  ({off}U)"
             macro_lines.append(line)
             print(f"    {line}")
+        if self.snap.sensor_type in (mt.SENSOR_HALL, mt.SENSOR_ABS_RAW) and macro_lines:
+            line_cal = "#define PRESET_SENSOR_CALIBRATED      (1U)"
+            macro_lines.append(line_cal)
+            print(f"    {line_cal}")
         print("-" * 78)
         self.calib_macros_text = "\n".join(macro_lines)
         if self.ui is not None and self.calib_macros_text:
@@ -1048,7 +1075,7 @@ class BenchRunnerBase:
     def print_summary(self) -> bool:
         counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0, "ABORT": 0, "BLOCKED": 0}
         print("\n" + "=" * 78)
-        print("  PMSM SDK V3 台架标定与分级功能验收汇总")
+        print("  PMSM SDK 台架标定与分级功能验收汇总")
         print("-" * 78)
         for r in self.results:
             counts[r.status] = counts.get(r.status, 0) + 1

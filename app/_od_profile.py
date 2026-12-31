@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PMSM SDK V3 — 外部对象字典描述文件 (PMSM-EDS JSON) 校验、哈希与匹配引擎
+PMSM SDK — 外部对象字典描述文件 (PMSM-EDS JSON) 校验、哈希与匹配引擎
 
 设计职责:
 1. 解析并严格校验目标工程的外部业务字典描述文件 (`Config/od_profile.json`):
@@ -48,7 +48,7 @@ FIXED_CORE_NAMES: frozenset[str] = frozenset({
     # 域 1 核心 (0x0100..0x011E)
     "RUN_CMD", "FAULT_CLR", "CTRL_MODE", "TELEM_GROUP", "SPD_TARGET",
     "POS_TARGET", "ID_SHADOW", "IQ_SHADOW", "UD_SHADOW",
-    "UQ_SHADOW", "SYNC_TOKEN", "VF_STEP", "STOP_MODE", "TELEM_DIV", "SYS_CMD",
+    "UQ_SHADOW", "SYNC_TOKEN", "OPEN_STEP", "STOP_MODE", "TELEM_DIV", "SYS_CMD",
     # 高位系统自描述区 (0xFE00..0xFE24) + 扩展/快照/外环拓扑区 (0xFE26..0xFE40) + 协议锁 (0xFF00)
     "SYS_MAGIC", "SYS_PROTO_VER", "SYS_BOARD_TAG", "SYS_FW_VER", "SYS_UID32",
     "SYS_CHAN_CAPS", "SYS_MOTOR_CAPS", "SYS_SENSOR_TYPE", "SYS_SENSOR_MASK",
@@ -1020,7 +1020,7 @@ def get_builtin_profile_paths() -> list[Path]:
     # 2. 源码开发态（位于研究工作区时）：优先发现同工作区 SDK 评估板声明式扩展包与产品工程字典
     ws_root = ap.sibling_workspace_root()
     if ws_root is not None:
-        targets_dir = ws_root / "embedded" / "PMSM_SDK_V3" / "Targets"
+        targets_dir = ws_root / "embedded" / "PMSM_SDK" / "Targets"
         if targets_dir.is_dir():
             candidates.extend(sorted(targets_dir.glob("*/Config/manifest.json")))
             candidates.extend(sorted(targets_dir.glob("*/Config/od_profile.json")))

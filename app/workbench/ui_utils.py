@@ -932,7 +932,7 @@ def decode_caps_summary(caps: int) -> str:
     if caps & (1 << 3):
         hw.append("硬件故障输入")
 
-    modes = [name for bit, name in ((17, "VF"), (18, "LOCK"), (19, "VOLT"), (20, "TRQ"), (21, "VEL"), (22, "POS")) if caps & (1 << bit)]
+    modes = [name for bit, name in ((17, "OPEN"), (18, "LOCK"), (19, "VOLT"), (20, "TRQ"), (21, "VEL"), (22, "POS")) if caps & (1 << bit)]
     prot = [name for bit, name in ((25, "OC"), (26, "STALL"), (27, "OT")) if caps & (1 << bit)]
 
     parts: list[str] = []

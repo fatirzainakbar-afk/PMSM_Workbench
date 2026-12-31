@@ -267,7 +267,7 @@ class _SafeExitDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    """PMSM SDK V3 多页一体化桌面上位机主窗体。"""
+    """PMSM SDK 多页一体化桌面上位机主窗体。"""
 
     sig_debug_rx = Signal(bytes)
     sig_debug_err = Signal(str)

@@ -51,12 +51,13 @@ extern "C" {
 #define PMSM_WB_CAP_HW_BRAKE            (1UL << 5)
 #define PMSM_WB_CAP_FBK_ANGLE           (1UL << 8)
 #define PMSM_WB_CAP_MODE_IDLE           (1UL << 16)
-#define PMSM_WB_CAP_MODE_OPEN_VF        (1UL << 17)
-#define PMSM_WB_CAP_MODE_LOCK_AXIS      (1UL << 18)
-#define PMSM_WB_CAP_MODE_VOLTAGE        (1UL << 19)
-#define PMSM_WB_CAP_MODE_TORQUE         (1UL << 20)
-#define PMSM_WB_CAP_MODE_VELOCITY       (1UL << 21)
-#define PMSM_WB_CAP_MODE_POSITION       (1UL << 22)
+#define PMSM_WB_CAP_MODE_LOCK_AXIS      (1UL << 17)
+#define PMSM_WB_CAP_MODE_OPEN_VOLT      (1UL << 18)
+#define PMSM_WB_CAP_MODE_OPEN_CURR      (1UL << 19)
+#define PMSM_WB_CAP_MODE_VOLTAGE        (1UL << 20)
+#define PMSM_WB_CAP_MODE_TORQUE         (1UL << 21)
+#define PMSM_WB_CAP_MODE_VELOCITY       (1UL << 22)
+#define PMSM_WB_CAP_MODE_POSITION       (1UL << 23)
 
 /* 主状态机枚举 (0x0002 MAIN_STATE) */
 typedef enum
@@ -72,16 +73,17 @@ typedef enum
     PMSM_WB_STATE_ALIGN  = 8U
 } PMSM_WB_MainState_e;
 
-/* 控制模式枚举 (0x0104 CTRL_MODE) */
+/* 控制模式枚举 (0x0104 CTRL_MODE，与 PMSM_WB_CAP_MODE_* 按 bit(16+mode) 1:1 对齐) */
 typedef enum
 {
     PMSM_WB_MODE_IDLE      = 0U,
-    PMSM_WB_MODE_TORQUE    = 1U,
-    PMSM_WB_MODE_VELOCITY  = 2U,
-    PMSM_WB_MODE_POSITION  = 3U,
+    PMSM_WB_MODE_LOCK_AXIS = 1U,
+    PMSM_WB_MODE_OPEN_VOLT = 2U,
+    PMSM_WB_MODE_OPEN_CURR = 3U,
     PMSM_WB_MODE_VOLTAGE   = 4U,
-    PMSM_WB_MODE_OPEN_VF   = 5U,
-    PMSM_WB_MODE_LOCK_AXIS = 6U
+    PMSM_WB_MODE_TORQUE    = 5U,
+    PMSM_WB_MODE_VELOCITY  = 6U,
+    PMSM_WB_MODE_POSITION  = 7U
 } PMSM_WB_CtrlMode_e;
 
 /* 传感器类型 (0xFE0E SYS_SENSOR_TYPE) */
@@ -141,7 +143,7 @@ typedef enum
 #define PMSM_WB_REG_UD_SHADOW           (0x0112U)
 #define PMSM_WB_REG_UQ_SHADOW           (0x0114U)
 #define PMSM_WB_REG_SYNC_TOKEN          (0x0116U)
-#define PMSM_WB_REG_VF_STEP             (0x0118U)
+#define PMSM_WB_REG_OPEN_STEP             (0x0118U)
 #define PMSM_WB_REG_STOP_MODE           (0x011AU)
 #define PMSM_WB_REG_TELEM_DIV           (0x011CU)
 #define PMSM_WB_REG_SYS_CMD             (0x011EU)
@@ -206,7 +208,7 @@ typedef struct
     int32_t  IqShadow_q16;   /**< 0x0110 */
     int32_t  UdShadow_q16;   /**< 0x0112 */
     int32_t  UqShadow_q16;   /**< 0x0114 */
-    int32_t  VfStep_q16;     /**< 0x0118 */
+    int32_t  OpenStep_q16;     /**< 0x0118 */
     uint32_t StopMode;       /**< 0x011A 0=FREE, 1=BRAKE */
     uint32_t TelemDiv;       /**< 0x011C 1..20 */
 } PMSM_WB_Control_t;

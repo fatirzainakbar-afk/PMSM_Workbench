@@ -35,10 +35,12 @@ import _telem_proto as tp  # noqa: E402
 from workbench.comm_hub import ModbusService  # noqa: E402
 from workbench.live_engine import LiveTelemetryEngine  # noqa: E402
 
-MODE_TORQUE = 1
-MODE_VELOCITY = 2
-MODE_VOLTAGE = 4
-MODE_LOCK_AXIS = 6
+MODE_LOCK_AXIS = mt.CTRL_MODE_LOCK_AXIS
+MODE_OPEN_VOLT = mt.CTRL_MODE_OPEN_VOLT
+MODE_OPEN_CURR = mt.CTRL_MODE_OPEN_CURR
+MODE_VOLTAGE = mt.CTRL_MODE_VOLTAGE
+MODE_TORQUE = mt.CTRL_MODE_TORQUE
+MODE_VELOCITY = mt.CTRL_MODE_VELOCITY
 
 STD_GROUP_BIN_CTRL = 16
 STD_GROUP_BIN_INNER = 17
@@ -717,7 +719,7 @@ class ParamIdentRunner:
             ans = self._cb.on_confirm_gate(
                 "⚠️ 阶段 3 安全确认：即将进入空载正向旋转辨识 (ψf / J / B / Tc)",
                 f"请确认电机转轴已脱开机械负载且周围无缠绕风险。\n"
-                f"电机将以有感开环电压模式 (MODE_VOLTAGE) 平滑正向旋转至最高约 {max_rpm:.0f} rpm，"
+                f"电机将以有角换相电压直驱模式 (MODE_VOLTAGE) 平滑正向旋转至最高约 {max_rpm:.0f} rpm，"
                 f"超速急停护栏 {guard_rpm:.0f} rpm；运行期间按 Space / Esc 可随时急停。",
                 (("go", "✓ 已确认空载安全，开始旋转辨识"), ("q", "取消阶段 3")),
             )

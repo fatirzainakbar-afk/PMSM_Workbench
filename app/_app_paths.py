@@ -89,7 +89,7 @@ def sibling_workspace_root() -> Path | None:
     if is_frozen():
         return None
     ws = bundle_root().parent
-    if (ws / "embedded" / "PMSM_SDK_V3").is_dir():
+    if (ws / "embedded" / "PMSM_SDK").is_dir():
         return ws
     return None
 
@@ -304,7 +304,7 @@ def default_profile_browse_dir() -> Path:
     """返回点击「载入描述文件」时文件对话框的默认起始目录。"""
     ws = sibling_workspace_root()
     if ws is not None:
-        targets = ws / "embedded" / "PMSM_SDK_V3" / "Targets"
+        targets = ws / "embedded" / "PMSM_SDK" / "Targets"
         if targets.is_dir():
             return targets
     up = user_profiles_dir()

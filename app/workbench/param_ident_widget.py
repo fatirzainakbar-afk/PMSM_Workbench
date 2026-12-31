@@ -292,7 +292,7 @@ class ParamIdentWidget(QWidget):
         top.addWidget(self.btn_s2)
 
         self.btn_s3 = QPushButton("③ 旋转磁链与惯量 (ψf/J/B)")
-        self.btn_s3.setToolTip("有感开环电压 (MODE_VOLTAGE) 空载正向多台阶运行，辨识 ψf (Wb)、J (kg·m²)、B 与 Tc（需人工确认空载）")
+        self.btn_s3.setToolTip("有角换相电压直驱 (MODE_VOLTAGE) 空载正向多台阶运行，辨识 ψf (Wb)、J (kg·m²)、B 与 Tc（需人工确认空载）")
         self.btn_s3.clicked.connect(lambda: self._start_task("stage3"))
         top.addWidget(self.btn_s3)
 

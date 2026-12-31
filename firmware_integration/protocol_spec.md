@@ -64,7 +64,7 @@
 | `0xFE06` | `SYS_FW_VER` | VER32 | 你的应用固件版本号（如 `v1.0.0` = `0x00010000UL`） |
 | `0xFE08` | `SYS_UID32` | U32 | 设备 32 位唯一 ID（用于 CMD/DATA/LOG 多口同板自动配对；无硬件 UID 时可填固定非零常量） |
 | `0xFE0A` | `SYS_CHAN_CAPS` | BITS | 通信与系统能力位掩码：<br>`b0=CMD_MODBUS(必须置1)`、`b1=DATA_TELEM`、`b2=LOG_STREAM`、`b3=SYS_NVM`、`b4=SYS_RESET`、`b5=SYS_ABS_MTP`、`b6=TELEM_BIN32`、`b7=TELEM_JF4` |
-| `0xFE0C` | `SYS_MOTOR_CAPS` | BITS | 电机能力位掩码（控制上位机下拉菜单显示哪些模式）：<br>`b0=HW_PHASE_CUR`、`b2=HW_TEMP`、`b5=HW_BRAKE`、`b8=FBK_ANGLE`<br>`b16=MODE_IDLE`、`b17=MODE_OPEN_VF`、`b18=MODE_LOCK_AXIS`、`b19=MODE_VOLTAGE`、`b20=MODE_TORQUE`、`b21=MODE_VELOCITY`、`b22=MODE_POSITION` |
+| `0xFE0C` | `SYS_MOTOR_CAPS` | BITS | 电机能力位掩码（控制上位机下拉菜单显示哪些模式，与 `0x0104` 按 `bit(16+mode)` 1:1 对齐）：<br>`b0=HW_PHASE_CUR`、`b2=HW_TEMP`、`b5=HW_BRAKE`、`b8=FBK_ANGLE`<br>`b16=MODE_IDLE(0)`、`b17=MODE_LOCK_AXIS(1)`、`b18=MODE_OPEN_VOLT(2)`、`b19=MODE_OPEN_CURR(3)`、`b20=MODE_VOLTAGE(4)`、`b21=MODE_TORQUE(5)`、`b22=MODE_VELOCITY(6)`、`b23=MODE_POSITION(7)` |
 | `0xFE0E` | `SYS_SENSOR_TYPE` | U32 | 当前位置传感器：`0=NONE, 1=HALL, 2=ABS_RAW, 3=EXTERNAL, 4=ABZ` |
 | `0xFE10` | `SYS_SENSOR_MASK` | BITS | 支持传感器掩码（`1U << sensor_type`） |
 | `0xFE12` | `SYS_FOC_FREQ_HZ` | U32 | 控制/采样基频（Hz，例如 `20000`；决定示波器时间轴） |
@@ -102,7 +102,7 @@
 | `0x000E` | `MECH_ANGLE` | U32 | 单圈机械角（`0..65535` 对应 `0..360°`） |
 | `0x0010` | `QUIESCENT` | U32 | 停稳静止空闲标志（`1` = 已停稳可安全改参/存盘，`0` = 运动中） |
 | `0x0012` | `CAPS` | U32 | 同 `0xFE0C`（电机能力掩码） |
-| `0x0014` | `STATUS_FLAGS` | U32 | 运行状态标志位（`b0=INITIALIZED, b1=PWM_ACTIVE`） |
+| `0x0014` | `STATUS_FLAGS` | U32 | 运行状态标志位（`b0=INITIALIZED, b1=PWM_ACTIVE, b7=QUIESCENT, b8=OFFSET_VALID, b9=ALIGN_ROUGH, b10=ALIGN_ABS`） |
 | `0x0016` | `TEMP_DC` | S32 | 功率级温度（单位 `0.1 °C`，如 `265` 表示 `26.5 °C`） |
 | `0x0018` | `POS_FBK` | S32 | 多圈累计连续机械角（ticks，每圈 `65536`） |
 
@@ -114,13 +114,13 @@
 | :---: | --- | :---: | :---: | --- |
 | `0x0100` | `RUN_CMD` | U32 | RW | 运行使能（`0=停机`, `1=启动`） |
 | `0x0102` | `FAULT_CLR` | U32 | WO | 写 `1` 清除故障（非故障态拒绝返回 `0x06`） |
-| `0x0104` | `CTRL_MODE` | U32 | RW | 控制模式（`0=IDLE, 1=TORQUE, 2=VELOCITY, 3=POSITION, 4=VOLTAGE, 5=OPEN_VF, 6=LOCK_AXIS`；运行态拒绝返回 `0x06`） |
+| `0x0104` | `CTRL_MODE` | U32 | RW | 控制模式（`0=IDLE, 1=LOCK_AXIS, 2=OPEN_VOLT, 3=OPEN_CURR, 4=VOLTAGE, 5=TORQUE, 6=VELOCITY, 7=POSITION`；运行态拒绝返回 `0x06`） |
 | `0x0106` | `TELEM_GROUP` | U32 | RW | 高频遥测组号（`0=关`；`1..5`=SDK 标准 JustFloat 4ch、`8..15`=板级自定义 JustFloat；`16..19`=SDK 标准 32 B 二进制、`32..63`=板级自定义 32 B 二进制） |
 | `0x0108` | `SPD_TARGET` | Q16 | RW | 速度环目标给定（PU） |
 | `0x010A` | `POS_TARGET` | S32 | RW | 位置环目标给定（ticks） |
 | `0x010E`~`0x0114` | `ID/IQ/UD/UQ_SHADOW` | Q16 | RW | 电流/电压矢量影子给定（写入后经 `0x0116=1` 原子生效） |
 | `0x0116` | `SYNC_TOKEN` | U32 | WO | 写 `1` 原子提交矢量影子给定 |
-| `0x0118` | `VF_STEP` | Q16 | RW | 开环 V/F 单拍电角增量 |
+| `0x0118` | `OPEN_STEP` | Q16 | RW | 开环旋转模式（`OPEN_VOLT` / `OPEN_CURR`）单拍电角增量 |
 | `0x011A` | `STOP_MODE` | U32 | RW | 停机策略（`0=FREE 滑行`, `1=BRAKE 电子刹车`） |
 | `0x011C` | `TELEM_DIV` | U32 | RW | 遥测降采样分频（`1..20`） |
 | `0x011E` | `SYS_CMD` | U32 | WO | 魔数维护命令：`0xA55A0001`=NVM 存盘、`0xA55A0002`=应答排空后软复位 |
@@ -142,7 +142,7 @@
 | **纯 RAM 在线调参（无 NVM）** | `0xFE0A` 清零 `b3 (SYS_NVM)` | 隐出「保存至 NVM」按钮与 NVM 脏态徽章，顶栏提示 `纯RAM`、权限列标 `可读写 (RW·RAM)`；200 ms 轮询不再读 `0xFE20`，台架 `nvm` 组自动 `SKIP`。**`stop_only` 运行态安全锁定不受影响**；建议搭配「导出/对比快照」留存参数后回写代码默认值。 |
 | **无软复位（仅硬件复位/断电重启）** | `0xFE0A` 清零 `b4 (SYS_RESET)` | 隐出「软复位」按钮；「安全退出」流程自动跳过 `SYS_CMD=0xA55A0002` 步骤，不再发送软复位帧。 |
 | **仅单口 Modbus（无高速示波/日志口）** | `0xFE0A` 清零 `b1 (DATA_TELEM)` / `b2 (LOG_STREAM)` | 隐出顶栏 `DATA` / `LOG` 入口、隐藏「自动化实验」页与示波器遥测源栏；200/600 ms 轮询、建链同步与安全退出均**零访问** `0x0106` / `0x011C`。 |
-| **精简控制模式（如仅速度闭环，无刹车/矢量）** | `0xFE0C` 仅置位 `b21 (MODE_VELOCITY)`，清零 `b5 (HW_BRAKE)`、`b19/b20` | 隐出「停机策略」行、「电流/电压矢量展开区」及未声明模式；200/600 ms 轮询与安全退出不再读写 `0x011A` 及 `0x010E..0x0116`。 |
+| **精简控制模式（如仅速度闭环，无刹车/矢量）** | `0xFE0C` 仅置位 `b22 (MODE_VELOCITY)`，清零 `b5 (HW_BRAKE)`、`b17..b21` | 隐出「停机策略」行、「电流/电压矢量展开区」及未声明模式；200/600 ms 轮询与安全退出不再读写 `0x011A` 及 `0x010E..0x0116`。 |
 | **无相电流/温度传感器** | `0xFE0C` 清零 `b0 (HW_PHASE_CUR)` / `b2 (HW_TEMP)` | 顶栏自动隐出 `Iq` / `温度` 状态胶囊，避免恒显无意义的 `0.000` / `0.0 °C`。 |
 
 > 防御兜底约定：即使第三方工具绕过 UI 手工写入未声明的 `SYS_CMD` 或未激活寄存器，固件侧也应返回 `0x02 (ILLEGAL DATA ADDRESS)`（参考 [`minimal_c_slave/pmsm_wb_slave.c`](minimal_c_slave/pmsm_wb_slave.c)）。若旧原型固件将 `0xFE0A` 或 `0xFE0C` 全填 `0`，上位机按宽松兼容策略保留全部入口。

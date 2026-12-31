@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PMSM SDK V3 — 统一上位机工具箱入口（分级菜单 + CLI 子命令直达）
+PMSM SDK — 统一上位机工具箱入口（分级菜单 + CLI 子命令直达）
 ===================================================================
 单一入口整合全部台架与调试工具，底层按职责保持独立模块：
   - console   单口 Modbus RTU 交互控制台（不占 VOFA+/Debug 口）
@@ -76,7 +76,7 @@ def _run_probe(rest: list[str]) -> int:
 
     parser = argparse.ArgumentParser(
         prog="pmsm_cli.py probe",
-        description="PMSM SDK V3 — 三通道只读身份握手探测 (CMD 0xFE00 / DATA 0xFE / LOG ASCII)",
+        description="PMSM SDK — 三通道只读身份握手探测 (CMD 0xFE00 / DATA 0xFE / LOG ASCII)",
     )
     parser.add_argument("-b", "--baud", type=int, default=mc.DEFAULT_BAUDRATE, help="CMD 与 LOG 探测波特率 (默认 115200)")
     parser.add_argument("--id", type=int, default=mc.DEFAULT_SLAVE_ID, help="CMD Modbus 从机号 (默认 1)")
@@ -265,7 +265,7 @@ def _run_interactive_hub() -> int:
         print(
             """
 ==================================================================
-  PMSM SDK V3 — 上位机工具箱 (TTL / RS-485 / USB-CDC)
+  PMSM SDK — 上位机工具箱 (TTL / RS-485 / USB-CDC)
 ==================================================================
   [1] Modbus RTU 交互控制台          (单口，不占 VOFA+/Debug 口)
   [2] Modbus RTU 帧诊断与链路压测    (单口，逐帧协议自检 / 压测)

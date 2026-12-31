@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PMSM SDK V3 双口台架标定与分级功能验收工具
+PMSM SDK 双口台架标定与分级功能验收工具
 ===================================================================
 面向 SDK V3（要求支持 0x0012 CAPS、0x001C SENSOR_TYPE、0x001E SENSOR_CAP_MASK，
 采用头文件 `.h` 单一真值传感契约），固定采用双口模式（Modbus RTU + 调试串口，
@@ -10,8 +10,8 @@ PMSM SDK V3 双口台架标定与分级功能验收工具
   L0 static     零发波协议/能力/基线/越界/分支守卫/影子/锁协议/200帧压测 -> GATE_BASE
   L1 passive    零发波人工激励（手盘转子 / NTC 升温 / FREE-BRAKE 阻尼手感）
   L2 nvm        零发波双槽 NVM 持久化（软复位 / 冷断电含双向 SDO 探活 / 二次覆盖 / 还原）
-  L3 openloop   低压开环只读硬件认证：O01 LOCK_AXIS 电流极性 -> O02 OPEN_VF 接线与转向
-                -> O03 OPEN_VF 运行态改参与 NVM 门禁 -> O04 VOLTAGE ±Uq 对称核验 -> GATE_HW_CERT（任一异常硬阻断 L4 闭环）
+  L3 openloop   低压开环只读硬件认证：O01 LOCK_AXIS 电流极性 -> O02 OPEN_VOLT 接线与转向
+                -> O03 OPEN_VOLT 运行态改参与 NVM 门禁 -> O04 VOLTAGE ±Uq 对称核验 -> GATE_HW_CERT（任一异常硬阻断 L4 闭环）
      calib      在线极性核验与传感器标定：O01 -> O02 -> O03 (HALL 三候选择优 / ABZ 翻转 /
                 ABS 锁轴微调)，输出可回填 motor_preset_profile_a.h 的 C 宏 -> GATE_HW_CERT
   L4 torque     内环转矩验证：C01 TORQUE ±Iq 双向闭环（依赖 GATE_HW_CERT）-> GATE_TORQUE
@@ -182,7 +182,7 @@ def _select_mode_interactive() -> str:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="pmsm_cli.py bench",
-        description="PMSM SDK V3 双口台架标定与分级功能验收工具（Modbus + 调试口）",
+        description="PMSM SDK 双口台架标定与分级功能验收工具（Modbus + 调试口）",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument("--self-test", action="store_true", help="运行纯 Python 诊断与霍尔代数离线自检（不连串口）")
@@ -200,11 +200,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--quiet-debug", action="store_true", help="关闭调试串口实时日志回显（默认开启）")
     parser.add_argument("--id", type=int, default=mt.DEFAULT_SLAVE_ID, help=f"Modbus 从机/节点地址 (默认: {mt.DEFAULT_SLAVE_ID})")
     parser.add_argument("-g", "--group", default=None, help="预设或逗号分隔分组: static, dryrun, commission, full, drive, fault 等")
-    parser.add_argument("--u-open", type=float, default=0.08, help="LOCK_AXIS / OPEN_VF / VOLTAGE 开环测试电压 PU (默认: 0.08)")
-    parser.add_argument("--vf-step", type=float, default=None, help="覆盖 OPEN_VF 单拍电角增量 (ticks/拍，默认自动选取)")
+    parser.add_argument("--u-open", type=float, default=0.08, help="LOCK_AXIS / OPEN_VOLT / VOLTAGE 开环电压初值 PU (有相电流时 O01 自动探压，默认: 0.08)")
+    parser.add_argument("--i-drag", type=float, default=0.06, help="O01 自适应探压目标电流与 OPEN_CURR (I/F) 强拖电流 PU (默认: 0.06)")
+    parser.add_argument(
+        "--open-drive",
+        choices=("auto", "curr", "volt"),
+        default="auto",
+        help="开环强拖模式: auto(默认，先静测电流环，通过则用 OPEN_CURR I/F，否则回退 OPEN_VOLT) / curr / volt",
+    )
+    parser.add_argument("--open-step", type=float, default=None, help="覆盖 OPEN_VOLT / OPEN_CURR 单拍电角增量 (ticks/拍，默认自动选取)")
     parser.add_argument("--iq-test", type=float, default=0.015, help="TORQUE 双向闭环验证电流幅值 PU (默认: 0.015)")
     parser.add_argument("--vel-pu", type=float, default=0.20, help="VELOCITY 速度闭环给定幅值 PU (默认: 0.20)")
-    parser.add_argument("--pole-pairs", type=int, default=7, help="预期电机极对数，用于 OPEN_VF 电/机比校核 (0=跳过，默认: 7)")
+    parser.add_argument("--pole-pairs", type=int, default=7, help="预期电机极对数，用于 OPEN_VOLT 电/机比校核 (0=跳过，默认: 7)")
     parser.add_argument("--spd-guard", type=float, default=0.60, help="软件超速急停护栏 PU (默认: 0.60)")
     parser.add_argument("--iq-guard", type=float, default=0.30, help="软件过流急停护栏 PU (默认: 0.30)")
     parser.add_argument(
@@ -231,6 +238,7 @@ def main(argv: list[str] | None = None, *, propagate_cancel: bool = False) -> in
     try:
         for name, val in (
             ("--u-open", args.u_open),
+            ("--i-drag", args.i_drag),
             ("--iq-test", args.iq_test),
             ("--vel-pu", abs(args.vel_pu)),
             ("--iq-guard", args.iq_guard),
@@ -282,7 +290,7 @@ def main(argv: list[str] | None = None, *, propagate_cancel: bool = False) -> in
     runner = BenchRunner(mb, dbg, args)
     all_ok = False
     print("=" * 66)
-    print("  PMSM SDK V3 — 台架标定与分级功能验收工具")
+    print("  PMSM SDK — 台架标定与分级功能验收工具")
     print(f"  Modbus 串口 : {mb_port} @ {args.baud} bps (Addr={args.id})")
     if dbg is not None:
         print(f"  Debug  串口 : {dbg.device} @ {args.debug_baud} bps (可选日志监听)")

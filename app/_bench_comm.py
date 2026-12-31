@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PMSM SDK V3 台架公共双口通信、状态模型与安全急停底座
+PMSM SDK 台架公共双口通信、状态模型与安全急停底座
 ===================================================================
 仅供 `app/pmsm_cli.py` 及其内部功能模块复用：
   - SDK V3 能力位、状态位、故障掩码、域 0 采样模型与入口快照模型
@@ -77,6 +77,8 @@ STAT_DRIVE_ALLOWED = 1 << 3
 STAT_FAULT_RESETTABLE = 1 << 5
 STAT_QUIESCENT = 1 << 7
 STAT_OFFSET_VALID = 1 << 8
+STAT_ALIGN_ROUGH = 1 << 9
+STAT_ALIGN_ABS = 1 << 10
 
 # 故障位 (0x0000 FAULT_CODE)
 FAULT_BIT_SENSOR = 1 << 8
@@ -323,7 +325,7 @@ class BoardSnapshot:
     ctrl_mode: int
     stop_mode: int | None
     telem_group: int | None
-    vf_step: int | None
+    open_step: int | None
     pos_target: int | None
     domain2: dict[int, int]
     domain3: dict[int, int]
@@ -1096,7 +1098,7 @@ class ModbusDriver:
 
         magic = u32(0)
         if magic != mt.SYS_MAGIC_VAL:
-            return False, None, f"非 PMSM SDK V3 设备 (0xFE00 Magic=0x{magic:08X} != 0x{mt.SYS_MAGIC_VAL:08X})"
+            return False, None, f"非 PMSM SDK 设备 (0xFE00 Magic=0x{magic:08X} != 0x{mt.SYS_MAGIC_VAL:08X})"
 
         proto_ver = u32(1)
         if proto_ver < mt.SYS_PROTO_VER_MIN:

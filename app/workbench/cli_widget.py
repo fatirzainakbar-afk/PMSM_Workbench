@@ -5,7 +5,7 @@ PMSM Workbench — 内嵌式完备 Modbus RTU CLI 控制台组件
 直接内嵌在「调试驾驶舱」示波器下方，与快捷按钮、后台状态轮询共享线程安全的 ModbusService：
   - 完整复刻 _modbus_core.py 全部交互命令：
       stat / en / dis / clr / mode / stopmode / sync / spd / vbus / telem / div
-      udq / idq / pos / vf / r / w / w32 / wq / params / gains / regs
+      udq / idq / pos / openstep / r / w / w32 / wq / params / gains / regs
       lock / unlock / freeze / raw / cls / help
   - 支持 ↑/↓ 命令历史、Tab 命令与寄存器名自动补全、后台线程执行（绝不阻塞 60 FPS 示波器）
   - CLI 切换 telem / div 时自动发射信号同步示波器与解码引擎
@@ -62,7 +62,7 @@ _CLI_COMMANDS: tuple[str, ...] = (
     "udq",
     "idq",
     "pos",
-    "vf",
+    "openstep",
     "r",
     "w",
     "w32",
@@ -86,10 +86,10 @@ _CLI_COMMANDS: tuple[str, ...] = (
 
 _HELP_TEXT = """常用快捷命令 (与 pmsm_cli console 同源，回车立即执行并实时在示波器观察):
   状态观测 : stat | id | spd [pu] | vbus | params | gains | regs [0|1|2|3|0xFE]
-  启停控制 : en | dis | clr | mode [0..6|idle|trq|vel|pos|volt|vf|lock]
+  启停控制 : en | dis | clr | mode [0..6|idle|trq|vel|pos|volt|open|lock]
              stopmode [0|1|free|brake] | sync [0..3]
   遥测控制 : telem [0|1..5|8..15|16..17|32..63] | div [1..20]   (自动同步上方示波器解码!)
-  矢量/位置: udq <ud> <uq> | idq <id> <iq> | vf <step_pu> | pos <ticks>
+  矢量/位置: udq <ud> <uq> | idq <id> <iq> | openstep <step_pu> | pos <ticks>
   系统维护 : save (NVM存盘并核验) | reset (延迟安全软复位)
   底层读写 : r <addr|name> [cnt=2] | w <addr|name> <u16> | w32 <addr|name> <s32> | wq <addr|name> <pu>
   安全与杂项: lock | unlock | freeze | raw [on|off] | cls | help   (支持 ↑↓ 历史与 Tab 动态补全)"""
@@ -799,17 +799,17 @@ class ModbusCliWidget(QWidget):
                 self.sig_output.emit("ok" if ok2 else "err", f"✓ 同步生效 Id={id_pu:+.4f}, Iq={iq_pu:+.4f} PU" if ok2 else f"✖ SyncToken 失败: {resp2}")
                 return
 
-            if cmd == "vf":
+            if cmd == "openstep":
                 if len(parts) < 2:
-                    ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_VF_STEP, 2, show_raw=show_raw, slave_id=sid)
+                    ok, regs, resp = self._call_mcli(mcli.tx_read_regs, client, mt.REG_OPEN_STEP, 2, show_raw=show_raw, slave_id=sid)
                     if ok and regs is not None:
-                        self.sig_output.emit("ok", f"VF_STEP = {mt.format_od_value(mt.REG_VF_STEP, mt.regs_to_u32(regs[0], regs[1]))}")
+                        self.sig_output.emit("ok", f"OPEN_STEP = {mt.format_od_value(mt.REG_OPEN_STEP, mt.regs_to_u32(regs[0], regs[1]))}")
                     else:
                         self.sig_output.emit("err", f"✖ 读取失败: {resp}")
                 else:
                     val_pu = float(parts[1])
-                    ok, resp = self._call_mcli(mcli.tx_write_u32, client, mt.REG_VF_STEP, mt.float_to_q16(val_pu), show_raw=show_raw, slave_id=sid)
-                    self.sig_output.emit("ok" if ok else "err", f"✓ VF_STEP ← {val_pu:+.5f}" if ok else f"✖ 写入失败: {resp}")
+                    ok, resp = self._call_mcli(mcli.tx_write_u32, client, mt.REG_OPEN_STEP, mt.float_to_q16(val_pu), show_raw=show_raw, slave_id=sid)
+                    self.sig_output.emit("ok" if ok else "err", f"✓ OPEN_STEP ← {val_pu:+.5f}" if ok else f"✖ 写入失败: {resp}")
                 return
 
             if cmd == "pos":

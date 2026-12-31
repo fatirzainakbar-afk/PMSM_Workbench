@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PMSM SDK V3 — 台架验收静态与无功测试组 (L0 static / L1 passive / L2 nvm)
+PMSM SDK — 台架验收静态与无功测试组 (L0 static / L1 passive / L2 nvm)
 ===================================================================
 作为 Mixin 注入 `_bench_suite.BenchRunner`，所有用例均为零发波安全操作。
 """
@@ -299,7 +299,7 @@ class BenchStaticCasesMixin:
                     if not ok_q or q_val != 1:
                         return "FAIL", f"修改非传感参数 0x{addr:04X} 后 QUIESCENT 变为 {q_val}"
         finally:
-            # 逆序还原：保证 ABS 传感器先恢复 SENSOR_INVERT (0x0218) 再恢复 SENSOR_OFFSET (0x0216)，闭环重立 ABSOLUTE 对齐态
+            # 逆序 LIFO 还原全部试验寄存器（Hall/ABS 标定参数均经 TRACK_RESET 复位下游并保持既有对齐状态）
             for addr, orig, _, _ in reversed(edits):
                 ok_bw, _, _ = self.mb.write_u32(addr, orig)
                 if ok_bw:
@@ -348,7 +348,7 @@ class BenchStaticCasesMixin:
         checked_deny = 0
         self.dirty_regs.add(mt.REG_CTRL_MODE)
         try:
-            for mode in range(7):
+            for mode in range(len(mt.CTRL_MODE_NAMES)):
                 allowed = self.has_mode(mode)
                 ok, exc, msg = self.mb.write_u16(mt.REG_CTRL_MODE, mode)
                 if allowed:
@@ -494,9 +494,12 @@ class BenchStaticCasesMixin:
             return "SKIP", "用户跳过"
 
         switched_mode = False
-        if self.snap.ctrl_mode in (5, 6) and self.has_mode(4):
+        if (
+            self.snap.ctrl_mode in (mt.CTRL_MODE_LOCK_AXIS, mt.CTRL_MODE_OPEN_VOLT, mt.CTRL_MODE_OPEN_CURR)
+            and self.has_mode(mt.CTRL_MODE_VOLTAGE)
+        ):
             self.dirty_regs.add(mt.REG_CTRL_MODE)
-            if self.mb.write_u16(mt.REG_CTRL_MODE, 4)[0]:
+            if self.mb.write_u16(mt.REG_CTRL_MODE, mt.CTRL_MODE_VOLTAGE)[0]:
                 switched_mode = True
                 time.sleep(0.02)
 
@@ -876,5 +879,5 @@ class BenchStaticCasesMixin:
         self.run_case("N04_restore_defaults", "nvm", "NVM 还原默认值并固化校验", n04)
 
     # --------------------------------------------------------
-    # L3 公共发波原语: LOCK_AXIS(0°), OPEN_VF 拖转, VOLTAGE ±Uq 对称核验
+    # L3 公共发波原语: LOCK_AXIS(0°), OPEN_VOLT 拖转, VOLTAGE ±Uq 对称核验
     # --------------------------------------------------------

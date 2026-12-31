@@ -113,7 +113,7 @@ class QuickControlRail(QWidget):
         self.cb_ctrl_mode = DeviceBoundCombo()
         for k, v in mt.CTRL_MODE_NAMES.items():
             self.cb_ctrl_mode.addItem(f"{k}:{v}", k)
-        self.cb_ctrl_mode.sync_confirmed(2, force=True)
+        self.cb_ctrl_mode.sync_confirmed(mt.CTRL_MODE_VELOCITY, force=True)
         self.cb_ctrl_mode.setToolTip("选中经 CMD 下发控制模式；仅固件回复 ACK 后更新（运行态切模式会被固件拒绝）")
         self.cb_ctrl_mode.set_commit_handler(
             lambda val, txt: self._write_reg(mt.REG_CTRL_MODE, int(val), f"控制模式 ({txt})")
@@ -256,9 +256,9 @@ class QuickControlRail(QWidget):
         ui = caps.ui
         all_ctrl_modes = [(f"{k}:{v}", k) for k, v in mt.CTRL_MODE_NAMES.items()]
         supported_modes = [(f"{k}:{mt.CTRL_MODE_NAMES[k]}", k) for k in ui.supported_ctrl_modes if k in mt.CTRL_MODE_NAMES]
-        fallback_mode = supported_modes[0][1] if supported_modes else 2
-        if 2 in ui.supported_ctrl_modes:
-            fallback_mode = 2
+        fallback_mode = supported_modes[0][1] if supported_modes else mt.CTRL_MODE_VELOCITY
+        if mt.CTRL_MODE_VELOCITY in ui.supported_ctrl_modes:
+            fallback_mode = mt.CTRL_MODE_VELOCITY
         self.cb_ctrl_mode.set_items(supported_modes or all_ctrl_modes, fallback_data=fallback_mode)
         self._lbl_ctrl_mode.setVisible(ui.show_ctrl_mode_row)
         self.cb_ctrl_mode.setVisible(ui.show_ctrl_mode_row)

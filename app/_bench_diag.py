@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PMSM SDK V3 台架纯数学诊断与霍尔代数引擎（零硬件依赖）
+PMSM SDK 台架纯数学诊断与霍尔代数引擎（零硬件依赖）
 ===================================================================
 提供：
   - 三相电流采样极性与 A/B/C 通道配对 18 模板最小二乘分类器 + 低侧 A 相反相检测
@@ -418,6 +418,333 @@ def pick_best_hall_candidate(evals: Sequence[HallCandidateEval]) -> HallCandidat
 
 
 # ============================================================
+# 纯开环双向 OPEN_VOLT 扫沿标定与多点 LOCK_AXIS 兜底求解器
+# ============================================================
+def _wrap_deg180(deg: float) -> float:
+    return ((deg + 180.0) % 360.0) - 180.0
+
+
+def _circ_mean_deg(angles_deg: Sequence[float]) -> tuple[float, float]:
+    """计算圆周均值 (deg in [0, 360)) 与合成矢量长度 R in [0, 1]。"""
+    if not angles_deg:
+        return 0.0, 0.0
+    sx = 0.0
+    sy = 0.0
+    for a in angles_deg:
+        rad = math.radians(a)
+        sx += math.cos(rad)
+        sy += math.sin(rad)
+    n = float(len(angles_deg))
+    r = math.hypot(sx, sy) / n
+    ang = math.degrees(math.atan2(sy, sx)) % 360.0
+    return ang, r
+
+
+def _extract_debounced_hall_edges(
+    elec_deg: Sequence[float],
+    hall_raw: Sequence[int],
+    *,
+    min_stable_samples: int = 3,
+) -> list[tuple[int, int, float]]:
+    """提取去抖后的合法霍尔跳变沿 (prev_code, new_code, elec_deg)，过滤 0/7 非法码与单拍毛刺。"""
+    n = min(len(elec_deg), len(hall_raw))
+    min_st = max(1, int(min_stable_samples))
+    edges: list[tuple[int, int, float]] = []
+
+    stable_code = 0
+    cand_code = 0
+    cand_run = 0
+    cand_edge_deg = 0.0
+
+    for i in range(n):
+        code = int(hall_raw[i])
+        if code < 1 or code > 6:
+            continue
+        ang = float(elec_deg[i]) % 360.0
+        if stable_code == 0:
+            if code == cand_code:
+                cand_run += 1
+            else:
+                cand_code = code
+                cand_run = 1
+            if cand_run >= min_st:
+                stable_code = cand_code
+                cand_code = 0
+                cand_run = 0
+            continue
+
+        if code == stable_code:
+            cand_code = 0
+            cand_run = 0
+            continue
+
+        if code == cand_code:
+            cand_run += 1
+        else:
+            cand_code = code
+            cand_run = 1
+            cand_edge_deg = ang
+
+        if cand_run >= min_st:
+            edges.append((stable_code, cand_code, cand_edge_deg))
+            stable_code = cand_code
+            cand_code = 0
+            cand_run = 0
+
+    return edges
+
+
+@dataclass(frozen=True)
+class HallSweepResult:
+    ok: bool
+    reason: str
+    cw_seq: tuple[int, ...] = ()
+    elec_offset_ticks: int = 0
+    offset_deg: float = 0.0
+    sector_widths_deg: tuple[float, ...] = ()
+    mean_lag_deg: float = 0.0
+    fwd_edge_count: int = 0
+    rev_edge_count: int = 0
+
+
+def analyze_hall_open_volt_sweep(
+    fwd_elec_deg: Sequence[float],
+    fwd_hall_raw: Sequence[int],
+    rev_elec_deg: Sequence[float],
+    rev_hall_raw: Sequence[int],
+    *,
+    min_stable_samples: int = 3,
+    max_lag_deg: float = 60.0,
+) -> HallSweepResult:
+    """根据双向慢速 OPEN_VOLT 采集的 (虚拟电角, hall_raw) 直接求解 CWSequence 与连续安装偏移。
+
+    物理原理：
+      正向拖转边沿角 θ+(a->b) = θ_edge + δ_load；
+      反向拖转边沿角 θ-(b->a) = θ_edge - δ_load；
+      圆周中点 θ_edge = wrap(θ- + 0.5 * wrap180(θ+ - θ-)) 抵消与转向反对称的一阶摩擦/负载角/迟滞。
+    """
+    fwd_edges = _extract_debounced_hall_edges(
+        fwd_elec_deg, fwd_hall_raw, min_stable_samples=min_stable_samples
+    )
+    rev_edges = _extract_debounced_hall_edges(
+        rev_elec_deg, rev_hall_raw, min_stable_samples=min_stable_samples
+    )
+    if len(fwd_edges) < 6 or len(rev_edges) < 6:
+        return HallSweepResult(
+            ok=False,
+            reason=f"霍尔有效跳变沿不足（疑似 OPEN_VOLT 失步或传感未接: 正向={len(fwd_edges)}, 反向={len(rev_edges)}）",
+            fwd_edge_count=len(fwd_edges),
+            rev_edge_count=len(rev_edges),
+        )
+
+    # 1. 从正向跳变沿中统计主单比特格雷环（过滤偶发回跳噪声）
+    fwd_by_pair: dict[tuple[int, int], list[float]] = {}
+    for a, b, ang in fwd_edges:
+        if bin(a ^ b).count("1") == 1:
+            fwd_by_pair.setdefault((a, b), []).append(ang)
+
+    rev_by_pair: dict[tuple[int, int], list[float]] = {}
+    for a, b, ang in rev_edges:
+        if bin(a ^ b).count("1") == 1:
+            rev_by_pair.setdefault((a, b), []).append(ang)
+
+    # 构造 12 种合法 120° 格雷环并找出正向/反向配对最完整且命中数最高的唯一环
+    all_cycles: list[tuple[int, ...]] = [CANONICAL_HALL_SEQ, tuple(reversed(CANONICAL_HALL_SEQ))]
+    best_cycle: tuple[int, ...] | None = None
+    best_score = (-1, -1)
+    for base_c in all_cycles:
+        covered = 0
+        hits = 0
+        for k in range(6):
+            a = base_c[k]
+            b = base_c[(k + 1) % 6]
+            nf = len(fwd_by_pair.get((a, b), ()))
+            nr = len(rev_by_pair.get((b, a), ()))
+            if nf > 0 and nr > 0:
+                covered += 1
+                hits += nf + nr
+        score = (covered, hits)
+        if score > best_score:
+            best_score = score
+            best_cycle = base_c
+
+    if best_cycle is None or best_score[0] < 6:
+        return HallSweepResult(
+            ok=False,
+            reason=f"正反向未集齐全部 6 条 120° 格雷跳变沿（仅配对 {best_score[0]}/6 条，请增大 --u-open 或放慢扫速）",
+            fwd_edge_count=len(fwd_edges),
+            rev_edge_count=len(rev_edges),
+        )
+
+    # 2. 对 6 条物理边界逐条取正反圆周中点并做失步/滞后角门控
+    edges_unbiased: list[float] = []
+    lags_deg: list[float] = []
+    for k in range(6):
+        a = best_cycle[k]
+        b = best_cycle[(k + 1) % 6]
+        tf, rf = _circ_mean_deg(fwd_by_pair[(a, b)])
+        tr, rr = _circ_mean_deg(rev_by_pair[(b, a)])
+        if rf < 0.70 or rr < 0.70:
+            return HallSweepResult(
+                ok=False,
+                reason=f"边沿 {a}<->{b} 多圈离散度过大 (Rf={rf:.2f}, Rr={rr:.2f})，疑似开环失步",
+                fwd_edge_count=len(fwd_edges),
+                rev_edge_count=len(rev_edges),
+            )
+        half_lag = 0.5 * _wrap_deg180(tf - tr)
+        if abs(half_lag) > max_lag_deg:
+            return HallSweepResult(
+                ok=False,
+                reason=f"边沿 {a}<->{b} 正反负载滞后角过大 ({half_lag:+.1f}° > ±{max_lag_deg:.0f}°)，疑似开环失步",
+                fwd_edge_count=len(fwd_edges),
+                rev_edge_count=len(rev_edges),
+            )
+        lags_deg.append(half_lag)
+        edges_unbiased.append((tr + half_lag) % 360.0)
+
+    # 3. 由 6 条物理边沿推导 6 个扇区宽度与中心角
+    widths: list[float] = []
+    centers: list[float] = []
+    for k in range(6):
+        e_in = edges_unbiased[(k - 1) % 6]
+        e_out = edges_unbiased[k]
+        w = (e_out - e_in) % 360.0
+        if not (25.0 <= w <= 95.0):
+            return HallSweepResult(
+                ok=False,
+                reason=f"扇区码 {best_cycle[k]} 宽度异常 ({w:.1f}°，标称 60°)，请检查霍尔接线或重扫",
+                fwd_edge_count=len(fwd_edges),
+                rev_edge_count=len(rev_edges),
+            )
+        widths.append(w)
+        centers.append((e_in + 0.5 * w) % 360.0)
+
+    # 4. 选中心最接近 0° 的扇区作为 CWSequence[0]，并计算 6 扇区平均连续偏移
+    best_k0 = min(range(6), key=lambda k: abs(_wrap_deg180(centers[k])))
+    cw_seq = tuple(best_cycle[(best_k0 + m) % 6] for m in range(6))
+    rot_widths = tuple(widths[(best_k0 + m) % 6] for m in range(6))
+    residuals = [_wrap_deg180(centers[(best_k0 + m) % 6] - 60.0 * m) for m in range(6)]
+    off_mean_raw, _ = _circ_mean_deg([r % 360.0 for r in residuals])
+    off_deg = _wrap_deg180(off_mean_raw)
+    off_ticks = int(round(off_deg * 65536.0 / 360.0)) & 0xFFFF
+
+    return HallSweepResult(
+        ok=True,
+        reason="OK",
+        cw_seq=cw_seq,
+        elec_offset_ticks=off_ticks,
+        offset_deg=off_deg,
+        sector_widths_deg=rot_widths,
+        mean_lag_deg=sum(lags_deg) / 6.0,
+        fwd_edge_count=len(fwd_edges),
+        rev_edge_count=len(rev_edges),
+    )
+
+
+@dataclass(frozen=True)
+class HallMultiLockResult:
+    ok: bool
+    reason: str
+    cw_seq: tuple[int, ...] = ()
+    elec_offset_ticks: int = 0
+    offset_deg: float = 0.0
+    used_shifted_grid: bool = False
+
+
+def solve_hall_multilock(
+    samples_0deg: Sequence[int],
+    samples_30deg: Sequence[int] | None = None,
+) -> HallMultiLockResult:
+    """单口 CMD 纯开环兜底：依据 0° 六点 (0/60/120/180/240/300°) 与可选 30° 偏置六点锁轴码求解 CWSequence。"""
+    s0 = tuple(int(x) for x in samples_0deg)
+    if len(s0) == 6 and is_valid_hall_gray_cycle(s0):
+        return HallMultiLockResult(
+            ok=True,
+            reason="0° 六点锁轴形成唯一 120° 格雷环",
+            cw_seq=s0,
+            elec_offset_ticks=0,
+            offset_deg=0.0,
+            used_shifted_grid=False,
+        )
+    if samples_30deg is not None:
+        s30 = tuple(int(x) for x in samples_30deg)
+        if len(s30) == 6 and is_valid_hall_gray_cycle(s30):
+            return HallMultiLockResult(
+                ok=True,
+                reason="0° 组踩沿，+30° 偏置六点锁轴形成唯一 120° 格雷环（检出 +30° 霍尔安装偏移）",
+                cw_seq=s30,
+                elec_offset_ticks=int(round(30.0 * 65536.0 / 360.0)) & 0xFFFF,
+                offset_deg=30.0,
+                used_shifted_grid=True,
+            )
+    return HallMultiLockResult(
+        ok=False,
+        reason=f"多点锁轴原始码未形成合法 120° 格雷环 (0°组={list(s0)}"
+        + (f", 30°组={list(samples_30deg)}" if samples_30deg is not None else "")
+        + ")",
+    )
+
+
+@dataclass(frozen=True)
+class AbsSweepResult:
+    ok: bool
+    reason: str
+    offset_ticks: int = 0
+    offset_deg: float = 0.0
+    lag_deg: float = 0.0
+    r_fwd: float = 0.0
+    r_rev: float = 0.0
+
+
+def analyze_abs_open_volt_sweep(
+    fwd_pairs: Sequence[tuple[int, int]],
+    rev_pairs: Sequence[tuple[int, int]],
+    pole_pairs: int,
+    *,
+    max_lag_deg: float = 60.0,
+) -> AbsSweepResult:
+    """根据双向慢速 OPEN_VOLT 采集的 (虚拟电角 ticks, ABS 机械角 ticks) 消摩擦求解 ABS ElecOffset_ticks。"""
+    pp = max(int(pole_pairs), 1)
+    if len(fwd_pairs) < 4 or len(rev_pairs) < 4:
+        return AbsSweepResult(
+            ok=False,
+            reason=f"ABS 双向扫沿有效样本过少 (fwd={len(fwd_pairs)}, rev={len(rev_pairs)})",
+        )
+
+    fwd_res_deg = [(((ev - (pp * mv)) & 0xFFFF) * 360.0 / 65536.0) for ev, mv in fwd_pairs]
+    rev_res_deg = [(((ev - (pp * mv)) & 0xFFFF) * 360.0 / 65536.0) for ev, mv in rev_pairs]
+    mf, rf = _circ_mean_deg(fwd_res_deg)
+    mr, rr = _circ_mean_deg(rev_res_deg)
+    if rf < 0.85 or rr < 0.85:
+        return AbsSweepResult(
+            ok=False,
+            reason=f"ABS 扫沿相位一致性不足 (Rf={rf:.2f}, Rr={rr:.2f})，疑似失步或极对数/方向配置错误",
+            r_fwd=rf,
+            r_rev=rr,
+        )
+    half_lag = 0.5 * _wrap_deg180(mf - mr)
+    if abs(half_lag) > max_lag_deg:
+        return AbsSweepResult(
+            ok=False,
+            reason=f"ABS 正反负载滞后角过大 ({half_lag:+.1f}° > ±{max_lag_deg:.0f}°)，疑似失步",
+            lag_deg=half_lag,
+            r_fwd=rf,
+            r_rev=rr,
+        )
+    off_deg = (mr + half_lag) % 360.0
+    off_ticks = int(round(off_deg * 65536.0 / 360.0)) & 0xFFFF
+    return AbsSweepResult(
+        ok=True,
+        reason="OK",
+        offset_ticks=off_ticks,
+        offset_deg=off_deg,
+        lag_deg=half_lag,
+        r_fwd=rf,
+        r_rev=rr,
+    )
+
+
+# ============================================================
 # 离线自检（纯 Python 算法回归，不依赖串口或硬件）
 # ============================================================
 def run_offline_self_test() -> int:
@@ -512,5 +839,86 @@ def run_offline_self_test() -> int:
     )
     assert winner is not None and winner.shift == 1 and winner.seq == (4, 6, 2, 3, 1, 5)
 
-    print("PMSM_BENCH_SELF_TEST_PASS (8 符号 + 10 置换 + 低侧 A 反相 + 144 组霍尔 + 3 候选择优)")
+    # 7. 纯开环双向 OPEN_VOLT Hall 扫沿（全 12 序列 × 0°/+30°/-30°/+14.5° 偏置 + 扇区不均 + 负载滞后 + 毛刺噪声 + 失步负例）
+    def _sim_hall_sweep(
+        true_seq: tuple[int, ...],
+        true_off_deg: float,
+        lag_deg: float,
+        asym_deg: tuple[float, ...] = (0.0, 4.0, -3.0, 2.0, -4.0, 1.0),
+    ) -> tuple[list[float], list[int], list[float], list[int]]:
+        # 构造 6 条物理边沿（true_seq[k] -> true_seq[(k+1)%6] 位于 true_off + 30 + 60*k + asym）
+        edges = [(true_off_deg + 30.0 + 60.0 * k + asym_deg[k]) % 360.0 for k in range(6)]
+
+        def _code_at(rotor_deg: float) -> int:
+            r = rotor_deg % 360.0
+            for k in range(6):
+                e_in = edges[(k - 1) % 6]
+                e_out = edges[k]
+                span = (e_out - e_in) % 360.0
+                if ((r - e_in) % 360.0) < span:
+                    return true_seq[k]
+            return true_seq[0]
+
+        n_pts = 1440  # 2 电圈，每步 0.5°
+        fwd_e = [(i * 0.5) % 360.0 for i in range(n_pts)]
+        fwd_h = [_code_at(e - lag_deg) for e in fwd_e]
+        rev_e = [(-i * 0.5) % 360.0 for i in range(n_pts)]
+        rev_h = [_code_at(e + lag_deg) for e in rev_e]
+        # 注入 1 拍毛刺与 0/7 非法码检验去抖
+        fwd_h[100] = 0
+        fwd_h[250] = 7
+        rev_h[300] = (rev_h[300] ^ 1) or 1
+        return fwd_e, fwd_h, rev_e, rev_h
+
+    for seq_t in all_12:
+        for off_t in (0.0, 14.5, -18.0, 29.0):
+            fe, fh, re_, rh = _sim_hall_sweep(seq_t, off_t, lag_deg=17.0)
+            sr = analyze_hall_open_volt_sweep(fe, fh, re_, rh)
+            assert sr.ok, f"Hall 扫沿失败 seq={seq_t} off={off_t}: {sr}"
+            assert sr.cw_seq == seq_t, f"Hall 序列不符: exp={seq_t}, got={sr.cw_seq}"
+            assert abs(_wrap_deg180(sr.offset_deg - off_t)) < 1.0, (
+                f"Hall 连续偏移误差过大: exp={off_t}, got={sr.offset_deg}"
+            )
+            assert abs(sr.mean_lag_deg - 17.0) < 1.0
+
+    # 30° 偏置验证（正好落在扇区边界）：应稳定恢复有效 120° 环且 |offset| ≈ 30°
+    fe30, fh30, re30, rh30 = _sim_hall_sweep((4, 6, 2, 3, 1, 5), 30.0, lag_deg=15.0, asym_deg=(0, 0, 0, 0, 0, 0))
+    sr30 = analyze_hall_open_volt_sweep(fe30, fh30, re30, rh30)
+    assert sr30.ok and is_valid_hall_gray_cycle(sr30.cw_seq) and abs(abs(sr30.offset_deg) - 30.0) < 1.0
+    # 负例：失步/缺沿必须拒绝
+    bad_sr = analyze_hall_open_volt_sweep([0.0] * 50, [4] * 50, [0.0] * 50, [4] * 50)
+    assert not bad_sr.ok
+
+    # 8. 单口 CMD 多点 LOCK_AXIS 兜底测试（正常 0° 组 + 踩沿切 30° 组 + 非法负例）
+    ml_ok = solve_hall_multilock((4, 6, 2, 3, 1, 5))
+    assert ml_ok.ok and ml_ok.cw_seq == (4, 6, 2, 3, 1, 5) and ml_ok.elec_offset_ticks == 0 and not ml_ok.used_shifted_grid
+    ml_30 = solve_hall_multilock((4, 4, 2, 3, 1, 5), (4, 6, 2, 3, 1, 5))
+    assert ml_30.ok and ml_30.cw_seq == (4, 6, 2, 3, 1, 5) and ml_30.used_shifted_grid and abs(ml_30.offset_deg - 30.0) < 0.1
+    assert not solve_hall_multilock((1, 2, 3, 4, 5, 6), (1, 2, 3, 4, 5, 6)).ok
+
+    # 9. 纯开环双向 OPEN_VOLT ABS 零偏求解测试（含 0/65530/32768 回绕 + ±15° 负载滞后 + 失步负例）
+    pp_test = 7
+    for true_off in (0, 65530, 12345, 32768):
+        lag_ticks = int(round(15.0 * 65536.0 / 360.0))
+        fwd_p = []
+        rev_p = []
+        for i in range(60):
+            mech = (i * 150) & 0xFFFF
+            rotor_e = (pp_test * mech + true_off) & 0xFFFF
+            fwd_p.append(((rotor_e + lag_ticks) & 0xFFFF, mech))
+            rev_p.append(((rotor_e - lag_ticks) & 0xFFFF, mech))
+        ar = analyze_abs_open_volt_sweep(fwd_p, rev_p, pp_test)
+        assert ar.ok, f"ABS 扫沿失败 off={true_off}: {ar}"
+        assert abs(bc.wrap_delta_u16(ar.offset_ticks, true_off)) <= 2, (
+            f"ABS 偏移不符: exp={true_off}, got={ar.offset_ticks}"
+        )
+        assert abs(ar.lag_deg - 15.0) < 0.5
+    # 负例：随机失步相位应被 R < 0.85 拦截
+    bad_abs = analyze_abs_open_volt_sweep([(i * 10922 & 0xFFFF, 0) for i in range(12)], [(0, 0)] * 12, 7)
+    assert not bad_abs.ok
+
+    print(
+        "PMSM_BENCH_SELF_TEST_PASS "
+        "(8 符号 + 10 置换 + 低侧 A 反相 + 144 组霍尔 + 双向 OPEN_VOLT 扫沿 + 多点锁轴 + ABS 消摩擦)"
+    )
     return 0

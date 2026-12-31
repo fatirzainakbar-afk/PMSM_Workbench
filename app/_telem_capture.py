@@ -92,7 +92,7 @@ TIMING_PROBE_REGS: tuple[tuple[str, int, str], ...] = (
     ("spd_dec_max_pu", 0x020C, "q16"),
 )
 
-CTRL_MODE_VELOCITY = 2
+CTRL_MODE_VELOCITY = mt.CTRL_MODE_VELOCITY
 STOP_MODE_FREE = 0
 STOP_MODE_BRAKE = 1
 

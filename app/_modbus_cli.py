@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PMSM SDK V3 — Modbus RTU 逐帧诊断、链路压测与交互控制台引擎
+PMSM SDK — Modbus RTU 逐帧诊断、链路压测与交互控制台引擎
 =============================================================================
 承接原 `_modbus_core.py` 的 CLI/诊断/压测逻辑，单向依赖 `_modbus_core` 与 `_bench_comm`，
 彻底消除模块循环导入，并为桌面端 `ModbusCliWidget` 提供无 `redirect_stdout` 的显式 `emit` 输出注入。
@@ -739,7 +739,7 @@ def _print_interactive_help() -> None:
   运行控制与科研调试:
     en | dis                       电机使能 / 停机 (0x0100 = 1 / 0)
     clr                            故障复位 (0x0102 = 1)
-    mode [0..6|idle|trq|vel|pos|volt|vf|lock]
+    mode [0..6|idle|trq|vel|pos|volt|open|lock]
                                    无参读模式; 带参切换控制模式 (0x0104)
     stopmode [0|1|free|brake]      无参读停机策略; 带参切换 FREE / BRAKE (0x011A)
     sync [0..3]                    无参读同步核; 带参切 Hall 同步核 (0x030E)
@@ -778,7 +778,7 @@ def run_interactive(client: Any) -> None:
   ║   支持寄存器名/0x地址/浮点PU直写 | ↑↓ 历史命令       ║
   ╚══════════════════════════════════════════════════════╝
 """)
-    print("  常用: stat | en | dis | clr | mode <vel|vf|lock> | spd <pu> | udq <d> <q> | telem <0..6>")
+    print("  常用: stat | en | dis | clr | mode <vel|open|lock> | spd <pu> | udq <d> <q> | telem <0..6>")
     print("  通用: r <addr|name> [cnt=2] | w / w32 / wq | params | gains | regs | lock/unlock | h | q")
     print()
 
@@ -1176,7 +1176,7 @@ def _run_session(
     log.setLevel(logging.DEBUG if debug else logging.WARNING)
 
     print("=" * 60)
-    print("  PMSM SDK V3 — Modbus RTU 协议栈测试与交互")
+    print("  PMSM SDK — Modbus RTU 协议栈测试与交互")
     print(f"  端口: {mt.SERIAL_PORT}  @ {mt.BAUDRATE}bps  从机号: {mt.SLAVE_ID}")
     print(f"  模式: {mode_label}")
     print("=" * 60)
@@ -1215,7 +1215,7 @@ def run_console(argv: list[str] | None = None, *, propagate_cancel: bool = False
     """单口 Modbus RTU 交互式上位机控制台入口。"""
     parser = argparse.ArgumentParser(
         prog="pmsm_cli.py console",
-        description="PMSM SDK V3 — 单口 Modbus RTU 交互控制台",
+        description="PMSM SDK — 单口 Modbus RTU 交互控制台",
     )
     parser.add_argument("-p", "--port", default=None, help="串口设备路径 (不指定则扫描空闲串口供选择)")
     parser.add_argument("-b", "--baud", type=int, default=DEFAULT_BAUDRATE, help=f"波特率 (默认: {DEFAULT_BAUDRATE})")
@@ -1245,7 +1245,7 @@ def run_diag(argv: list[str] | None = None, *, propagate_cancel: bool = False) -
 
     parser = argparse.ArgumentParser(
         prog="pmsm_cli.py diag",
-        description="PMSM SDK V3 — 单口 Modbus RTU 逐帧自检与链路压测",
+        description="PMSM SDK — 单口 Modbus RTU 逐帧自检与链路压测",
     )
     parser.add_argument("-p", "--port", default=None, help="串口设备路径 (不指定则扫描空闲串口供选择)")
     parser.add_argument("-b", "--baud", type=int, default=DEFAULT_BAUDRATE, help=f"波特率 (默认: {DEFAULT_BAUDRATE})")

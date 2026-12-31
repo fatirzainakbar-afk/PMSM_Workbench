@@ -126,7 +126,7 @@ static uint8_t _ReadReg32(const PMSM_WB_Slave_t *pSlave, uint16_t addr, uint32_t
             case PMSM_WB_REG_IQ_SHADOW:   *pVal = (uint32_t)pSlave->Ctrl.IqShadow_q16; return PMSM_WB_EXC_OK;
             case PMSM_WB_REG_UD_SHADOW:   *pVal = (uint32_t)pSlave->Ctrl.UdShadow_q16; return PMSM_WB_EXC_OK;
             case PMSM_WB_REG_UQ_SHADOW:   *pVal = (uint32_t)pSlave->Ctrl.UqShadow_q16; return PMSM_WB_EXC_OK;
-            case PMSM_WB_REG_VF_STEP:     *pVal = (uint32_t)pSlave->Ctrl.VfStep_q16;   return PMSM_WB_EXC_OK;
+            case PMSM_WB_REG_OPEN_STEP:     *pVal = (uint32_t)pSlave->Ctrl.OpenStep_q16;   return PMSM_WB_EXC_OK;
             case PMSM_WB_REG_STOP_MODE:   *pVal = pSlave->Ctrl.StopMode;               return PMSM_WB_EXC_OK;
             case PMSM_WB_REG_TELEM_DIV:   *pVal = pSlave->Ctrl.TelemDiv;               return PMSM_WB_EXC_OK;
             default:                      return PMSM_WB_EXC_ILLEGAL_ADDR; /* WO 或未映射 */
@@ -191,7 +191,7 @@ static uint8_t _WriteReg32(PMSM_WB_Slave_t *pSlave, uint16_t addr, uint32_t val)
                 return PMSM_WB_EXC_OK;
 
             case PMSM_WB_REG_CTRL_MODE:
-                if (val > PMSM_WB_MODE_LOCK_AXIS)
+                if (val > PMSM_WB_MODE_POSITION)
                 {
                     return PMSM_WB_EXC_ILLEGAL_VAL;
                 }
@@ -242,8 +242,8 @@ static uint8_t _WriteReg32(PMSM_WB_Slave_t *pSlave, uint16_t addr, uint32_t val)
                 }
                 return PMSM_WB_EXC_OK;
 
-            case PMSM_WB_REG_VF_STEP:
-                pSlave->Ctrl.VfStep_q16 = (int32_t)val;
+            case PMSM_WB_REG_OPEN_STEP:
+                pSlave->Ctrl.OpenStep_q16 = (int32_t)val;
                 return PMSM_WB_EXC_OK;
 
             case PMSM_WB_REG_STOP_MODE:
