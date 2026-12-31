@@ -69,6 +69,13 @@ class QuickControlRail(QWidget):
         self._write_vectors = write_vectors_fn
         self._sync_mode_addr: int | None = None
         self._fault_active: bool = False
+        self._show_open_step: bool = True
+        self._foc_freq_hz: int = 20000
+        self._pole_pairs: int = 0
+        self._last_open_step_raw: int = 0
+        self._blocked_modes: frozenset[int] = frozenset()
+        self._blocked_mode_reason: str = ""
+        self._cmd_connected: bool = False
 
         self.setMinimumWidth(235)
         self.setMaximumWidth(320)
@@ -115,9 +122,7 @@ class QuickControlRail(QWidget):
             self.cb_ctrl_mode.addItem(f"{k}:{v}", k)
         self.cb_ctrl_mode.sync_confirmed(mt.CTRL_MODE_VELOCITY, force=True)
         self.cb_ctrl_mode.setToolTip("选中经 CMD 下发控制模式；仅固件回复 ACK 后更新（运行态切模式会被固件拒绝）")
-        self.cb_ctrl_mode.set_commit_handler(
-            lambda val, txt: self._write_reg(mt.REG_CTRL_MODE, int(val), f"控制模式 ({txt})")
-        )
+        self.cb_ctrl_mode.set_commit_handler(self._commit_ctrl_mode)
         rg.addWidget(self.cb_ctrl_mode, 1, 1, 1, 2)
 
         self._lbl_stop_mode = QLabel("停机:")
@@ -187,8 +192,8 @@ class QuickControlRail(QWidget):
         sl.addLayout(qgrid)
         lay.addWidget(self._spd_box)
 
-        # 可折叠矢量给定区（仅展开时参与按页回读）
-        self.btn_vec_fold = QPushButton("▸ 矢量给定 (Idq / Udq)")
+        # 可折叠矢量与开环给定区（仅展开时参与按页回读）
+        self.btn_vec_fold = QPushButton("▸ 矢量与开环给定 (Idq / Udq / 电频)")
         self.btn_vec_fold.setCheckable(True)
         self.btn_vec_fold.setChecked(False)
         lay.addWidget(self.btn_vec_fold)
@@ -212,6 +217,47 @@ class QuickControlRail(QWidget):
         btn_vec = QPushButton("原子提交 Idq + Udq")
         btn_vec.clicked.connect(self._on_send_vectors)
         vg.addWidget(btn_vec, 2, 0, 1, 4)
+
+        # OPEN_STEP (0x0118) 开环旋转虚拟电频控制（OPEN_VOLT / OPEN_CURR I/F 共用）
+        self._open_step_box = QWidget()
+        osl = QVBoxLayout(self._open_step_box)
+        osl.setContentsMargins(0, 4, 0, 0)
+        osl.setSpacing(3)
+        os_row = QHBoxLayout()
+        os_row.setContentsMargins(0, 0, 0, 0)
+        os_row.setSpacing(4)
+        os_row.addWidget(QLabel("开环电频:"))
+        self.sp_open_hz = DeviceBoundSpinBox()
+        self.sp_open_hz.setRange(-250.0, 250.0)
+        self.sp_open_hz.setDecimals(2)
+        self.sp_open_hz.setSingleStep(1.0)
+        self.sp_open_hz.sync_confirmed(0.0, force=True)
+        self.sp_open_hz.setToolTip(
+            "OPEN_STEP (0x0118)：设置 OPEN_VOLT / OPEN_CURR (I/F) 虚拟电角度旋转电频 (Hz)，\n"
+            "固件自动按 OpenAcc_pu (0x0214) 平滑斜坡追频；输入后按 Enter 下发"
+        )
+        self.sp_open_hz.set_commit_handler(self._commit_open_hz)
+        os_row.addWidget(self.sp_open_hz, 1)
+        self._lbl_open_hz_unit = QLabel("Hz ↵")
+        os_row.addWidget(self._lbl_open_hz_unit)
+        osl.addLayout(os_row)
+
+        self.lbl_open_step_info = QLabel("≈ 0.0 rpm | 0.00 ticks/拍")
+        osl.addWidget(self.lbl_open_step_info)
+
+        os_qrow = QHBoxLayout()
+        os_qrow.setContentsMargins(0, 0, 0, 0)
+        os_qrow.setSpacing(3)
+        for hz_preset in (-10.0, -5.0, 0.0, 5.0, 10.0, 20.0):
+            lbl_p = f"{hz_preset:+.0f}" if hz_preset != 0 else "0"
+            bp = QPushButton(lbl_p)
+            bp.setStyleSheet("QPushButton { padding: 2px 2px; font-size:10.5px; }")
+            bp.setToolTip(f"下发开环电频 {hz_preset:+.1f} Hz (OPEN_STEP 0x0118)")
+            bp.clicked.connect(lambda _c=False, v=hz_preset: self._quick_open_hz(v))
+            os_qrow.addWidget(bp)
+        osl.addLayout(os_qrow)
+        vg.addWidget(self._open_step_box, 3, 0, 1, 4)
+
         self.vec_box.setVisible(False)
         self.btn_vec_fold.toggled.connect(self._on_toggle_vec_fold)
         lay.addWidget(self.vec_box)
@@ -225,6 +271,8 @@ class QuickControlRail(QWidget):
             f"QPushButton:disabled {{ background-color:{t.disabled_bg}; color:{t.disabled_fg}; border-color:{t.disabled_border}; }}"
         )
         self._lbl_spd_unit.setStyleSheet(f"color:{t.text_muted}; font-family:Menlo,monospace; font-size:11px;")
+        self._lbl_open_hz_unit.setStyleSheet(f"color:{t.text_muted}; font-family:Menlo,monospace; font-size:11px;")
+        self.lbl_open_step_info.setStyleSheet(f"color:{t.text_muted}; font-family:Menlo,monospace; font-size:10.5px;")
         self.btn_vec_fold.setStyleSheet(
             f"QPushButton {{ text-align:left; padding:4px 8px; color:{t.text_accent}; }}"
             f"QPushButton:disabled {{ color:{t.disabled_fg}; }}"
@@ -251,15 +299,55 @@ class QuickControlRail(QWidget):
             self._fault_active = flag
             self._refresh_fault_btn_style()
 
+    def _refresh_enable_policy(self) -> None:
+        cur_m = self.cb_ctrl_mode.confirmed_data()
+        if cur_m is None:
+            cur_m = self.cb_ctrl_mode.currentData()
+        cur_m_i = int(cur_m) if cur_m is not None else -1
+        if self._cmd_connected and cur_m_i in self._blocked_modes:
+            self.btn_en.setEnabled(False)
+            mname = mt.CTRL_MODE_NAMES.get(cur_m_i, str(cur_m_i))
+            self.btn_en.setToolTip(
+                f"当前处于 0U 未标定态，禁止在 {mname} 下使能；\n"
+                "请先切至 LOCK_AXIS / OPEN_VOLT / OPEN_CURR，或在「标定与验收向导」完成标定并重烧 1U。"
+            )
+        else:
+            self.btn_en.setEnabled(self._cmd_connected)
+            self.btn_en.setToolTip("下发使能指令 (RUN_CMD=1)" if self._cmd_connected else "需先连接 CMD (Modbus) 串口")
+
     def apply_capabilities(self, caps: Any) -> int | None:
-        """按统一 SessionCapabilities 投影快捷控制栏：固件未声明的能力整行/整区直接隐出。"""
+        """按统一五源策略快照投影快捷控制栏：能力裁剪、0U 闭环硬锁、OD 指纹保护与通道使能。"""
         ui = caps.ui
-        all_ctrl_modes = [(f"{k}:{v}", k) for k, v in mt.CTRL_MODE_NAMES.items()]
-        supported_modes = [(f"{k}:{mt.CTRL_MODE_NAMES[k]}", k) for k in ui.supported_ctrl_modes if k in mt.CTRL_MODE_NAMES]
-        fallback_mode = supported_modes[0][1] if supported_modes else mt.CTRL_MODE_VELOCITY
-        if mt.CTRL_MODE_VELOCITY in ui.supported_ctrl_modes:
+        eng = caps.engine
+        self._cmd_connected = bool(caps.links.cmd_connected)
+        self.setEnabled(self._cmd_connected)
+        self.setToolTip("" if self._cmd_connected else "需先连接 CMD (Modbus) 串口")
+
+        self._blocked_modes = frozenset(getattr(eng, "blocked_ctrl_modes", ()))
+        self._blocked_mode_reason = str(getattr(eng, "blocked_ctrl_mode_reason", ""))
+
+        modes_policy = getattr(caps, "modes", ())
+        policy_items: list[tuple[str, Any, bool, str]] = []
+        if modes_policy:
+            for ma in modes_policy:
+                if not ma.supported:
+                    continue
+                lbl = f"{ma.mode_id}:{ma.name}" if ma.allowed else f"{ma.mode_id}:{ma.name} [🔒0U]"
+                policy_items.append((lbl, ma.mode_id, ma.allowed, ma.reason))
+        if not policy_items:
+            for k in ui.supported_ctrl_modes:
+                if k in mt.CTRL_MODE_NAMES:
+                    policy_items.append((f"{k}:{mt.CTRL_MODE_NAMES[k]}", k, True, ""))
+        if not policy_items:
+            policy_items = [(f"{k}:{v}", k, True, "") for k, v in mt.CTRL_MODE_NAMES.items()]
+
+        allowed_modes = [d for _l, d, en, _t in policy_items if en]
+        fallback_mode = allowed_modes[0] if allowed_modes else policy_items[0][1]
+        if mt.CTRL_MODE_VELOCITY in allowed_modes:
             fallback_mode = mt.CTRL_MODE_VELOCITY
-        self.cb_ctrl_mode.set_items(supported_modes or all_ctrl_modes, fallback_data=fallback_mode)
+        elif mt.CTRL_MODE_OPEN_CURR in allowed_modes:
+            fallback_mode = mt.CTRL_MODE_OPEN_CURR
+        self.cb_ctrl_mode.set_items_with_policy(policy_items, fallback_data=fallback_mode)
         self._lbl_ctrl_mode.setVisible(ui.show_ctrl_mode_row)
         self.cb_ctrl_mode.setVisible(ui.show_ctrl_mode_row)
 
@@ -271,26 +359,48 @@ class QuickControlRail(QWidget):
         self._sync_mode_addr = ui.sync_mode_addr
         self._lbl_sync_mode.setVisible(ui.show_sync_mode_row)
         self.cb_sync_mode.setVisible(ui.show_sync_mode_row)
-        self.cb_sync_mode.setEnabled(ui.show_sync_mode_row)
+        od_ro = bool(getattr(eng, "od_hash_mismatch", False))
+        self.cb_sync_mode.setEnabled(ui.show_sync_mode_row and (not od_ro))
         if ui.show_sync_mode_row and self._sync_mode_addr is not None:
-            self.cb_sync_mode.setToolTip(
-                f"选中经 CMD 下发观测输入同步核 (0x{self._sync_mode_addr:04X})，仅非运行态允许切换"
-            )
+            if od_ro:
+                self.cb_sync_mode.setToolTip("OD 契约指纹不匹配，已启用只读保护，禁止写入业务参数区")
+            else:
+                self.cb_sync_mode.setToolTip(
+                    f"选中经 CMD 下发观测输入同步核 (0x{self._sync_mode_addr:04X})，仅非运行态允许切换"
+                )
 
+        vel_allowed = mt.CTRL_MODE_VELOCITY not in self._blocked_modes
         self._spd_box.setVisible(ui.show_speed_box)
+        self._spd_box.setEnabled(self._cmd_connected and vel_allowed)
+        if not vel_allowed:
+            self._spd_box.setToolTip(self._blocked_mode_reason)
+        else:
+            self._spd_box.setToolTip("空闲时实时同步板卡 SPD_TARGET；输入框按 Enter 或滑条松手下发并凭固件 ACK 生效")
+
+        self._show_open_step = bool(getattr(ui, "show_open_step", False))
+        self._foc_freq_hz = int(getattr(ui, "foc_freq_hz", 20000) or 20000)
+        self._pole_pairs = int(getattr(ui, "pole_pairs", 0) or 0)
+        self._open_step_box.setVisible(self._show_open_step)
+        self._refresh_open_step_readout(self._last_open_step_raw)
+
         self.btn_vec_fold.setVisible(ui.show_vector_fold)
+        fold_title = "矢量与开环给定 (Idq / Udq / 电频)" if self._show_open_step else "矢量给定 (Idq / Udq)"
         if not ui.show_vector_fold:
             self.btn_vec_fold.blockSignals(True)
             self.btn_vec_fold.setChecked(False)
-            self.btn_vec_fold.setText("▸ 矢量给定 (Idq / Udq)")
+            self.btn_vec_fold.setText("▸ " + fold_title)
             self.btn_vec_fold.blockSignals(False)
             self.vec_box.setVisible(False)
+        else:
+            self.btn_vec_fold.setText(("▾ " if self.btn_vec_fold.isChecked() else "▸ ") + fold_title)
+        self._refresh_enable_policy()
         return self._sync_mode_addr
 
     def sync_mirror(self, cfg: dict[str, Any]) -> None:
         """将板卡真实命令态静默镜像到快捷控制栏各控件（编辑/展开/拖动期间防抢焦）。"""
         if "ctrl_mode" in cfg:
             self.cb_ctrl_mode.sync_confirmed(int(cfg["ctrl_mode"]))
+            self._refresh_enable_policy()
         if "stop_mode" in cfg:
             self.cb_stop_mode.sync_confirmed(int(cfg["stop_mode"]))
         if "sync_mode" in cfg:
@@ -301,6 +411,8 @@ class QuickControlRail(QWidget):
                 self.sp_spd_target.sync_confirmed(spd_pu)
             if not self.sp_spd_target.is_editing():
                 self.sl_spd.sync_confirmed(int(round(spd_pu * 100)))
+        if "open_step" in cfg:
+            self._sync_open_step_raw(int(cfg["open_step"]), force=False)
         if "vectors" in cfg:
             id_v, iq_v, ud_v, uq_v = cfg["vectors"]
             for sp, val in ((self.sp_id, id_v), (self.sp_iq, iq_v), (self.sp_ud, ud_v), (self.sp_uq, uq_v)):
@@ -312,6 +424,7 @@ class QuickControlRail(QWidget):
     def sync_written_reg(self, addr: int, u32: int) -> None:
         if addr == mt.REG_CTRL_MODE:
             self.cb_ctrl_mode.sync_confirmed(u32, force=True)
+            self._refresh_enable_policy()
         elif addr == mt.REG_STOP_MODE:
             self.cb_stop_mode.sync_confirmed(u32, force=True)
         elif self._sync_mode_addr is not None and addr == self._sync_mode_addr:
@@ -320,6 +433,8 @@ class QuickControlRail(QWidget):
             spd_pu = max(-1.0, min(1.0, mt.u32_to_s32(u32) / 65536.0))
             self.sp_spd_target.sync_confirmed(spd_pu, force=True)
             self.sl_spd.sync_confirmed(int(round(spd_pu * 100)), force=True)
+        elif addr == mt.REG_OPEN_STEP:
+            self._sync_open_step_raw(u32, force=True)
 
     def sync_estop_zero(self) -> None:
         self.sp_spd_target.sync_confirmed(0.0, force=True)
@@ -327,8 +442,59 @@ class QuickControlRail(QWidget):
 
     def _on_toggle_vec_fold(self, checked: bool) -> None:
         self.vec_box.setVisible(checked)
-        self.btn_vec_fold.setText(("▾ " if checked else "▸ ") + "矢量给定 (Idq / Udq)")
+        fold_title = "矢量与开环给定 (Idq / Udq / 电频)" if self._show_open_step else "矢量给定 (Idq / Udq)"
+        self.btn_vec_fold.setText(("▾ " if checked else "▸ ") + fold_title)
         self.sig_vec_fold_changed.emit(checked)
+
+    def _commit_ctrl_mode(self, val: Any, txt: str) -> bool:
+        mode_i = int(val)
+        ok = self._write_reg(mt.REG_CTRL_MODE, mode_i, f"控制模式 ({txt})")
+        if ok and mode_i in (mt.CTRL_MODE_OPEN_VOLT, mt.CTRL_MODE_OPEN_CURR, mt.CTRL_MODE_LOCK_AXIS):
+            if self.btn_vec_fold.isVisible() and not self.btn_vec_fold.isChecked():
+                self.btn_vec_fold.setChecked(True)
+        if ok:
+            self._refresh_enable_policy()
+        return ok
+
+    def _open_step_q16_from_hz(self, hz: float) -> int:
+        foc = max(1000.0, float(self._foc_freq_hz))
+        ticks_per_step = float(hz) * 65536.0 / foc
+        raw_s32 = int(round(ticks_per_step * 65536.0))
+        limit = 8192 * 65536
+        raw_s32 = max(-limit, min(limit, raw_s32))
+        return raw_s32 & 0xFFFFFFFF
+
+    def _refresh_open_step_readout(self, raw_u32: int) -> None:
+        s32 = mt.u32_to_s32(int(raw_u32))
+        ticks_per_step = s32 / 65536.0
+        foc = max(1000.0, float(self._foc_freq_hz))
+        hz = ticks_per_step * foc / 65536.0
+        if self._pole_pairs > 0:
+            rpm = hz * 60.0 / float(self._pole_pairs)
+            self.lbl_open_step_info.setText(f"≈ {rpm:+.1f} rpm | {ticks_per_step:+.2f} ticks/拍")
+        else:
+            self.lbl_open_step_info.setText(f"{ticks_per_step:+.2f} ticks/拍 (f_FOC={int(foc)} Hz)")
+
+    def _sync_open_step_raw(self, raw_u32: int, *, force: bool = False) -> None:
+        self._last_open_step_raw = int(raw_u32) & 0xFFFFFFFF
+        s32 = mt.u32_to_s32(self._last_open_step_raw)
+        foc = max(1000.0, float(self._foc_freq_hz))
+        hz = (s32 / 65536.0) * foc / 65536.0
+        hz_clamped = max(self.sp_open_hz.minimum(), min(self.sp_open_hz.maximum(), hz))
+        self.sp_open_hz.sync_confirmed(hz_clamped, force=force)
+        self._refresh_open_step_readout(self._last_open_step_raw)
+
+    def _commit_open_hz(self, hz_val: float) -> bool:
+        raw_u32 = self._open_step_q16_from_hz(hz_val)
+        ok = self._write_reg(mt.REG_OPEN_STEP, raw_u32, f"开环电频 {hz_val:+.2f} Hz (OPEN_STEP)")
+        if ok:
+            self._last_open_step_raw = raw_u32
+            self._refresh_open_step_readout(raw_u32)
+        return ok
+
+    def _quick_open_hz(self, hz_val: float) -> None:
+        if self._commit_open_hz(hz_val):
+            self.sp_open_hz.sync_confirmed(hz_val, force=True)
 
     def _commit_sync_mode(self, val: Any, txt: str) -> bool:
         if self._sync_mode_addr is None:

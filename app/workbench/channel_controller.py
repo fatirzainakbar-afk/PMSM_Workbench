@@ -63,6 +63,7 @@ class ChannelBarController(QGroupBox):
     sig_estop_clicked = Signal()
     sig_ports_updated = Signal(object)       # list[tuple[SerialPortInfo, bool]]
     sig_discover_busy_changed = Signal(bool)
+    sig_trust_badge_clicked = Signal(str)    # target_tab: "bench" | "od"
 
     # 内部后台线程 → Qt 主线程信号
     _sig_ports_scanned = Signal(int, object, object)
@@ -129,6 +130,7 @@ class ChannelBarController(QGroupBox):
         self._telem_warn_kind: str = "丢帧"
         self._telem_dormant: bool = False
         self._telem_dormant_gid: int = 0
+        self._trust_header: Any = None
 
         self._sig_ports_scanned.connect(self._apply_scanned_ports)
         self._sig_cmd_hs_done.connect(self._on_cmd_handshake_done)
@@ -331,6 +333,11 @@ class ChannelBarController(QGroupBox):
         self.lbl_st_spd = self._make_pill("Spd: —")
         self.lbl_st_iq = self._make_pill("Iq: —")
         self.lbl_st_telem = self._make_pill("Telem: 离线")
+        self.btn_st_trust = QPushButton("")
+        self.btn_st_trust.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_st_trust.setVisible(False)
+        self.btn_st_trust.setMaximumHeight(24)
+        self.btn_st_trust.clicked.connect(self._on_trust_badge_clicked)
         for w in (
             self.lbl_st_state,
             self.lbl_st_fault,
@@ -339,6 +346,7 @@ class ChannelBarController(QGroupBox):
             self.lbl_st_spd,
             self.lbl_st_iq,
             self.lbl_st_telem,
+            self.btn_st_trust,
         ):
             row2.addWidget(w)
 
@@ -417,8 +425,41 @@ class ChannelBarController(QGroupBox):
         self.lbl_st_iq.setVisible(ui.show_pill_iq)
         self.lbl_st_temp.setVisible(ui.show_pill_temp)
         self.lbl_st_telem.setVisible(ui.show_pill_telem)
+        self._trust_header = getattr(caps, "trust_header", None)
+        self._refresh_trust_pill()
         self._status_row_widget.setVisible(ui.show_status_row)
         self._sync_connect_controls()
+
+    def _on_trust_badge_clicked(self) -> None:
+        th = self._trust_header
+        target = getattr(th, "target_tab", "bench") if th is not None else "bench"
+        self.sig_trust_badge_clicked.emit(str(target))
+
+    def _refresh_trust_pill(self, t: ThemeTokens | None = None) -> None:
+        th_tok = current_theme() if t is None else t
+        hdr = self._trust_header
+        if hdr is None or not getattr(hdr, "visible", False):
+            self.btn_st_trust.setVisible(False)
+            return
+        self.btn_st_trust.setVisible(True)
+        self.btn_st_trust.setText(str(hdr.badge_text))
+        self.btn_st_trust.setToolTip(str(hdr.tooltip))
+        kind = str(getattr(hdr, "badge_kind", "info"))
+        if kind == "ok":
+            bg, fg, bdr = th_tok.ok_bg, th_tok.ok_fg, th_tok.ok_border
+        elif kind == "warn":
+            bg, fg, bdr = th_tok.warn_bg, th_tok.warn_fg, th_tok.warn_border
+        elif kind == "err":
+            bg, fg, bdr = th_tok.err_bg, th_tok.err_fg, th_tok.err_border
+        else:
+            bg, fg, bdr = th_tok.info_bg, th_tok.info_fg, th_tok.info_border
+        set_style_cached(
+            self.btn_st_trust,
+            (th_tok.mode, kind),
+            f"QPushButton {{ background-color:{bg}; color:{fg}; border:1px solid {bdr}; "
+            f"border-radius:4px; padding:1px 8px; font-size:11px; font-weight:700; }}"
+            f"QPushButton:hover {{ border-color:{th_tok.border_strong}; }}",
+        )
 
     def refresh_identity_header(
         self,
@@ -480,6 +521,7 @@ class ChannelBarController(QGroupBox):
             else:
                 set_style_cached(self.lbl_st_fault, (th.mode, "neutral"), neutral)
         self.refresh_telem_pill(th)
+        self._refresh_trust_pill(th)
 
     def set_telem_dormant(self, dormant: bool, group_id: int = 0) -> None:
         """设置顶部遥测胶囊的页外休眠提示态，并立即刷新展示。"""

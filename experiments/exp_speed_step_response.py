@@ -91,6 +91,8 @@ class SpeedStepResponseExperiment(BaseExperiment):
         "完成「静止基线 → 阶跃运行 → 停机恢复」无损录波并计算上升时间、超调量、稳态纹波与电流峰值。"
     )
     requires_motion = True
+    required_modes = (tc.CTRL_MODE_VELOCITY,)
+    writes_od_params = False
     default_tag = "speed_step"
 
     def param_specs(self) -> list[ParamSpec]:
@@ -173,7 +175,7 @@ class SpeedStepResponseExperiment(BaseExperiment):
     ) -> tuple[bool, str]:
         _ = (profile, params)
         if caps is not None and bool(getattr(caps.links, "cmd_connected", False)) and caps.identity is not None:
-            if 2 not in getattr(caps.ui, "supported_ctrl_modes", (2,)):
+            if tc.CTRL_MODE_VELOCITY not in getattr(caps.ui, "supported_ctrl_modes", (tc.CTRL_MODE_VELOCITY,)):
                 return False, "当前固件未启用速度闭环模式 (MODE_VELOCITY)"
         return True, ""
 

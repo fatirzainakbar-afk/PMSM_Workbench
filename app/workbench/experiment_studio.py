@@ -353,6 +353,8 @@ class ExperimentStudioWidget(QWidget):
     sig_status = Signal(str)
     sig_queue_finished = Signal()
     sig_plugins_changed = Signal(int)
+    sig_request_trust_hw = Signal()
+    sig_jump_to_bench = Signal()
     _sig_probe_done = Signal(int, str, bool, object, object)     # req_id, exp_id, silent, cur_params, snap
     _sig_prestart_done = Signal(int, str, object, object)        # req_id, exp_id, params, snap
 
@@ -512,6 +514,20 @@ class ExperimentStudioWidget(QWidget):
         self.lbl_sys_hint.setWordWrap(True)
         rlay.addWidget(self.lbl_sys_hint)
 
+        self._policy_act_row = QWidget()
+        pal = QHBoxLayout(self._policy_act_row)
+        pal.setContentsMargins(0, 0, 0, 0)
+        pal.setSpacing(6)
+        self.btn_policy_trust = QPushButton("✓ 信任已标定硬件（熟台架放行）")
+        self.btn_policy_trust.clicked.connect(self.sig_request_trust_hw.emit)
+        self.btn_policy_bench = QPushButton("前往「标定与验收向导」 ↗")
+        self.btn_policy_bench.clicked.connect(self.sig_jump_to_bench.emit)
+        pal.addWidget(self.btn_policy_trust)
+        pal.addWidget(self.btn_policy_bench)
+        pal.addStretch(1)
+        self._policy_act_row.setVisible(False)
+        rlay.addWidget(self._policy_act_row)
+
         # 主垂直分割：动态参数表单 / 统一指标表+日志
         vsplit = QSplitter(Qt.Orientation.Vertical)
 
@@ -618,6 +634,10 @@ class ExperimentStudioWidget(QWidget):
     def has_experiments(self) -> bool:
         """当前是否已发现至少 1 个内置或外部工况插件（无插件时主窗体自动隐藏本页）。"""
         return bool(self._experiments)
+
+    def experiments(self) -> list[BaseExperiment]:
+        """返回当前已发现的全部工况插件列表（供五源全局策略中枢统一裁决）。"""
+        return list(self._experiments)
 
     def reload_plugins(self, initial: bool = False) -> None:
         if self.is_running():
@@ -899,74 +919,143 @@ class ExperimentStudioWidget(QWidget):
             self.lbl_sys_hint.setText("当前工况暂无需要自动推算的参数覆盖（可直接按表单启动）。")
 
     def apply_capabilities(self, caps: Any, profile: Any = None) -> None:
-        """同步当前已连接板卡的能力快照与对象字典，前置置灰当前固件不支持的实验插件。"""
+        """消费五源统一策略快照：同步连接态、按板卡推荐度重排工况并施加 0U / OD 只读 / 实证信任门控。"""
         self._caps = caps
         self._profile = profile
+        self._link_mask = int(caps.links.link_mask)
+        if not bool(caps.links.cmd_connected):
+            self._probe_req_id += 1
+        self._apply_ordered_experiments(getattr(caps, "ordered_exp_ids", ()))
         self._refresh_support_gate()
+
+    def _apply_ordered_experiments(self, ordered_ids: tuple[str, ...]) -> None:
+        if not ordered_ids or not self._experiments:
+            return
+        cur_order = tuple(e.exp_id for e in self._experiments)
+        by_id = {e.exp_id: e for e in self._experiments}
+        new_list = [by_id[eid] for eid in ordered_ids if eid in by_id]
+        for e in self._experiments:
+            if e.exp_id not in ordered_ids:
+                new_list.append(e)
+        if tuple(e.exp_id for e in new_list) == cur_order:
+            return
+        prev_id = self._current_exp.exp_id if self._current_exp is not None else ""
+        self._experiments = new_list
+        self.list_exps.blockSignals(True)
+        self.list_exps.clear()
+        sel_idx = 0
+        for i, exp in enumerate(self._experiments):
+            item = QListWidgetItem(f"[{exp.category} · {exp.canonical_exp_code()}]\n{exp.name}")
+            item.setData(Qt.ItemDataRole.UserRole, exp.exp_id)
+            self.list_exps.addItem(item)
+            if exp.exp_id == prev_id:
+                sel_idx = i
+        if self._experiments:
+            self.list_exps.setCurrentRow(sel_idx)
+            self._current_exp = self._experiments[sel_idx]
+        self.list_exps.blockSignals(False)
+
+    def _current_exp_access(self) -> Any:
+        exp = self._current_exp
+        if exp is None or self._caps is None:
+            return None
+        exp_map = getattr(self._caps, "experiments", None)
+        if isinstance(exp_map, dict):
+            return exp_map.get(exp.exp_id)
+        return None
 
     def _check_current_exp_support(self, params: dict[str, Any] | None = None) -> tuple[bool, str]:
         exp = self._current_exp
         if exp is None or self._caps is None or not bool(getattr(self._caps.links, "cmd_connected", False)):
             return True, ""
-        try:
-            return exp.check_support(self._caps, self._profile, params)
-        except Exception:
-            return True, ""
+        acc = self._current_exp_access()
+        if acc is not None and not acc.can_run:
+            # 仅缺 DATA 时不算固件不支持，交给链路提示
+            if acc.tier in ("unsupported", "blocked"):
+                return False, acc.reason
+        if params is not None:
+            try:
+                return exp.check_support(self._caps, self._profile, params)
+            except Exception:
+                return True, ""
+        return True, ""
 
     def _refresh_support_gate(self) -> None:
         t = current_theme()
+        exp_map = getattr(self._caps, "experiments", {}) if self._caps is not None else {}
+        cmd_conn = bool(self._link_mask & LINK_CMD)
+
         for i in range(self.list_exps.count()):
             it = self.list_exps.item(i)
             if it is None or i >= len(self._experiments):
                 continue
             exp_i = self._experiments[i]
-            ok_i, reason_i = (
-                exp_i.check_support(self._caps, self._profile, None)
-                if (self._caps is not None and bool(getattr(self._caps.links, "cmd_connected", False)))
-                else (True, "")
-            )
+            acc_i = exp_map.get(exp_i.exp_id) if isinstance(exp_map, dict) else None
             base_txt = f"[{exp_i.category} · {exp_i.canonical_exp_code()}]\n{exp_i.name}"
-            it.setText(base_txt if ok_i else f"{base_txt}  [当前固件不支持]")
-            it.setToolTip("" if ok_i else f"当前连接固件不支持：{reason_i}")
+            if cmd_conn and acc_i is not None and acc_i.badge_text:
+                it.setText(f"{base_txt}  [{acc_i.badge_text}]")
+                it.setToolTip(acc_i.reason if acc_i.reason else f"{acc_i.badge_text}：{exp_i.name}")
+            else:
+                it.setText(base_txt)
+                it.setToolTip("")
 
         running_active = self.is_running()
         running = running_active or self._prestart_pending
-        has_cmd = bool(self._link_mask & LINK_CMD)
+        has_cmd = cmd_conn
         has_both = (self._link_mask & (LINK_CMD | LINK_DATA)) == (LINK_CMD | LINK_DATA)
-        sup_ok, sup_reason = self._check_current_exp_support()
+        acc = self._current_exp_access()
 
-        # 启动 / 中止严格单槽位互斥：空闲只显「启动工况」，运行中只显「中止」
         self.btn_start.setVisible(not running_active)
         self.btn_stop.setVisible(running_active)
         self.btn_stop.setEnabled(running_active)
         self._sync_result_buttons()
 
-        if has_cmd and (not sup_ok):
-            self.btn_recommend.setEnabled(False)
-            self.btn_recommend.setToolTip(f"当前固件不支持本工况：{sup_reason}")
-            self.btn_start.setEnabled(False)
-            self.btn_start.setToolTip(f"当前固件不支持本工况：{sup_reason}")
-            self.lbl_sys_hint.setStyleSheet(
-                f"background:{t.err_bg}; border:1px solid {t.err_border}; border-radius:4px; padding:5px 8px; "
-                f"color:{t.err_fg}; font-weight:700; font-size:11.5px;"
+        if has_cmd and acc is not None and acc.tier in ("unsupported", "blocked"):
+            self.btn_recommend.setEnabled(acc.can_recommend and not running)
+            self.btn_recommend.setToolTip(
+                "读取板卡当前加减速度/限幅等参数，按本工况物理公式自动回填推荐采样与阶段时长"
+                if acc.can_recommend
+                else acc.reason
             )
-            self.lbl_sys_hint.setText(f"⚠ 当前连接固件不支持本实验工况：{sup_reason}")
+            self.btn_start.setEnabled(False)
+            self.btn_start.setToolTip(acc.reason)
+            is_warn = acc.tier == "blocked"
+            bg = t.warn_bg if is_warn else t.err_bg
+            fg = t.warn_fg if is_warn else t.err_fg
+            bdr = t.warn_border if is_warn else t.err_border
+            self.lbl_sys_hint.setStyleSheet(
+                f"background:{bg}; border:1px solid {bdr}; border-radius:4px; padding:5px 8px; "
+                f"color:{fg}; font-weight:700; font-size:11.5px;"
+            )
+            prefix = f"{acc.badge_text} · " if acc.badge_text else "⚠ "
+            self.lbl_sys_hint.setText(f"{prefix}{acc.reason}")
+            show_actions = bool(acc.needs_hw_trust or acc.needs_reflash_1u)
+            self._policy_act_row.setVisible(show_actions)
+            self.btn_policy_trust.setVisible(bool(acc.needs_hw_trust))
+            self.btn_policy_bench.setVisible(show_actions)
             return
 
+        self._policy_act_row.setVisible(False)
         self.lbl_sys_hint.setStyleSheet(
             f"background:{t.info_bg}; border:1px solid {t.info_border}; border-radius:4px; padding:5px 8px; "
             f"color:{t.text_accent}; font-family:Menlo,monospace; font-size:11px;"
         )
+        if not has_cmd:
+            self.lbl_sys_hint.setText("未连接 CMD (Modbus) 串口 — 连接后将自动读取板卡参数并给出推荐采样时长")
         self.btn_recommend.setEnabled(has_cmd and not running)
         self.btn_recommend.setToolTip(
             "读取板卡当前加减速度/限幅等参数，按本工况物理公式自动回填推荐采样与阶段时长"
             if has_cmd
             else format_missing_links(self._link_mask, LINK_CMD)
         )
-        self.btn_start.setEnabled(has_both and not running)
-        self.btn_start.setToolTip(
-            "按当前配置启动自动化科研工况采集" if has_both else format_missing_links(self._link_mask, LINK_CMD | LINK_DATA)
-        )
+        can_start_policy = True if acc is None else bool(acc.can_run)
+        self.btn_start.setEnabled(has_both and can_start_policy and not running)
+        if not has_both:
+            self.btn_start.setToolTip(format_missing_links(self._link_mask, LINK_CMD | LINK_DATA))
+        elif acc is not None and not acc.can_run and acc.reason:
+            self.btn_start.setToolTip(acc.reason)
+        else:
+            self.btn_start.setToolTip("按当前配置启动自动化科研工况采集")
 
     def _sync_result_buttons(self) -> None:
         """无录波产出/输出目录时自动隐藏复盘与打开目录按钮。"""

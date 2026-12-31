@@ -86,6 +86,11 @@ class ParamIdentWidget(QWidget):
     sig_status = Signal(str)
     sig_finished = Signal(bool, str)
     sig_running_changed = Signal(bool)
+    sig_ident_step_updated = Signal(str, bool, str, object)  # step_id, ok, summary, meta_dict
+    sig_gate_mirror = Signal(bool, str, str, object)         # active, title, body, choices
+    sig_live_mirror = Signal(str)
+    sig_request_trust_hw = Signal()
+    sig_jump_to_wizard = Signal()
 
     # 内部跨线程 Qt 信号
     _sig_log = Signal(str)
@@ -180,6 +185,37 @@ class ParamIdentWidget(QWidget):
         if th is not None and th.is_alive() and threading.current_thread() is not th:
             th.join(timeout=max(0.2, timeout_ms / 1000.0))
 
+    def run_pipeline_task(self, task: str) -> bool:
+        """供 Tab 4 统一向导调度器启动参数辨识或闭环动态测试，返回是否成功发起。"""
+        if self._running:
+            return False
+        if task == "verify_compare":
+            can_v_cur = True if self._caps is None else self._caps.ui.avail_verify_cur
+            can_v_spd = True if self._caps is None else self._caps.ui.avail_verify_spd
+            if can_v_cur and can_v_spd:
+                self._start_task("verify")
+            elif can_v_cur:
+                self._start_task("verify_cur")
+            elif can_v_spd:
+                self._start_task("verify_spd")
+            else:
+                return False
+            return self._running
+        self._start_task(task)
+        return self._running
+
+    def run_compare_if_ready(self) -> bool:
+        """若前置辨识与闭环结果已就绪，自动生成显式参数对比报告。"""
+        can_cmp, _ = self._can_run_comparison()
+        if not can_cmp:
+            return False
+        self._on_click_compare()
+        return self._session.comparison is not None
+
+    def resolve_external_gate(self, key: str) -> None:
+        """允许 Tab 4 向导页镜像门控条直接响应确认按钮。"""
+        self._on_gate_clicked(key)
+
     def set_cmd_linked(self, linked: bool) -> None:
         was_linked = self._cmd_linked
         self._cmd_linked = linked
@@ -257,6 +293,7 @@ class ParamIdentWidget(QWidget):
 
     def apply_capabilities(self, caps: SessionCapabilities) -> None:
         self._caps = caps
+        self.set_cmd_linked(bool(caps.links.cmd_connected))
         if caps.identity is not None:
             self._ident = caps.identity
             self._sync_cfg_spinboxes_to_scale(force=False)
@@ -467,6 +504,24 @@ class ParamIdentWidget(QWidget):
         glay.addLayout(self.gate_btn_row)
         root.addWidget(self.gate_bar)
 
+        # --- 4b. 全局信任策略提示条（受 0U 硬锁或极性信任门控时显示）---
+        self.policy_banner = QFrame()
+        self.policy_banner.setObjectName("IdentPolicyBanner")
+        self.policy_banner.setVisible(False)
+        pbl = QHBoxLayout(self.policy_banner)
+        pbl.setContentsMargins(10, 5, 10, 5)
+        pbl.setSpacing(8)
+        self.lbl_policy_banner = QLabel("")
+        self.lbl_policy_banner.setWordWrap(True)
+        pbl.addWidget(self.lbl_policy_banner, 1)
+        self.btn_policy_trust = QPushButton("✓ 信任已标定硬件")
+        self.btn_policy_trust.clicked.connect(self.sig_request_trust_hw.emit)
+        pbl.addWidget(self.btn_policy_trust)
+        self.btn_policy_wizard = QPushButton("前往向导 ↗")
+        self.btn_policy_wizard.clicked.connect(self.sig_jump_to_wizard.emit)
+        pbl.addWidget(self.btn_policy_wizard)
+        root.addWidget(self.policy_banner)
+
         # --- 5. 实时执行阶段与物理遥测状态条 ---
         srow = QHBoxLayout()
         srow.setSpacing(10)
@@ -664,6 +719,17 @@ class ParamIdentWidget(QWidget):
             if arch is not None:
                 arch.pop("stage1_rs", None)
             self._reset_param_rows(("rs", "v_dead"), "辨识进行中...")
+            self._switch_plot_mode("rs")
+
+        elif task == "stage1_2":
+            self._session.stage1 = None
+            self._session.stage2_d = None
+            self._session.stage2_q = None
+            if arch is not None:
+                arch.pop("stage1_rs", None)
+                arch.pop("stage2_rl", None)
+            self._reset_param_rows(("rs", "v_dead"), "辨识进行中...")
+            self._reset_param_rows(("ld", "lq"), "待辨识")
             self._switch_plot_mode("rs")
 
         elif task == "stage2":
@@ -907,6 +973,7 @@ class ParamIdentWidget(QWidget):
     def _on_manual_scale_committed(self) -> None:
         self._sync_cfg_spinboxes_to_scale(force=True)
         self._refresh_scale_banner()
+        self._refresh_buttons()
         self._recompute_displayed_si()
         self._redraw_active_plot()
 
@@ -1017,6 +1084,7 @@ class ParamIdentWidget(QWidget):
             ax.setTextPen(pg.mkPen(t.text_secondary))
 
         self._refresh_scale_banner()
+        self._refresh_buttons()
         self._recompute_displayed_si()
         self._redraw_active_plot()
 
@@ -1063,28 +1131,69 @@ class ParamIdentWidget(QWidget):
         )
 
     def _refresh_buttons(self) -> None:
+        t = current_theme()
         cmd_ok = self._modbus.is_connected()
         data_ok = self._telem is not None and self._telem.is_connected()
-        if self._caps is not None:
-            can_elec = self._caps.ui.avail_ident_elec
-            can_rot = self._caps.ui.avail_ident_rot
-            can_v_cur = self._caps.ui.avail_verify_cur
-            can_v_spd = self._caps.ui.avail_verify_spd
-        else:
-            can_elec = cmd_ok and data_ok
-            can_rot = cmd_ok and data_ok
-            can_v_cur = cmd_ok and data_ok
-            can_v_spd = cmd_ok and data_ok
-
         idle = not self._running
         has_s1 = self._session.stage1 is not None and self._session.stage1.ok
         can_cmp, cmp_tip = self._can_run_comparison()
 
-        self.btn_run_all.setEnabled(idle and can_elec and can_rot)
-        self.btn_s1.setEnabled(idle and can_elec)
-        self.btn_s2.setEnabled(idle and can_elec)
-        self.btn_s3.setEnabled(idle and can_rot and has_s1)
-        self.btn_verify.setEnabled(idle and (can_v_cur or can_v_spd))
+        ip = self._caps.ident_policy if self._caps is not None else None
+        if ip is not None:
+            can_all = ip.can_run_all
+            can_s1 = ip.can_stage1
+            can_s2 = ip.can_stage2
+            can_s3 = ip.can_stage3 and has_s1
+            can_v = ip.can_verify_cur or ip.can_verify_spd
+            tip_all = ip.reason_all or "依次执行：阶段1(静止电阻) → 阶段2(静止电感) → 人工安全确认 → 阶段3(空载旋转磁链与惯量)"
+            tip_s1 = ip.reason_stage1 or "LOCK_AXIS (0°) 多台阶直流回归分离定子电阻 Rs (Ω) 与逆变器死区压降 Vdead (V)"
+            tip_s2 = ip.reason_stage2 or "基于已测 Rs 施加欧姆自限流 D/Q 轴电压脉冲，20 kHz 暂态拟合 Ld 与 Lq (mH)"
+            if not has_s1 and (not ip.needs_reflash_1u) and (self._caps is not None and self._caps.ui.avail_ident_rot):
+                tip_s3 = "请先执行阶段 ① 静止电阻辨识（阶段 ③ 需用 Rs 扣除定子欧姆压降），或直接点击「▶ 全流程向导辨识」"
+            else:
+                tip_s3 = ip.reason_stage3 or "有角换相电压直驱 (MODE_VOLTAGE) 空载正向多台阶运行，辨识 ψf (Wb)、J (kg·m²)、B 与 Tc"
+            tip_v = ip.reason_verify or "零参数写回：实测当前固件电流环/速度环阶跃响应并反解 τe_fw 与 b0_fw"
+
+            if ip.banner_text and cmd_ok and data_ok:
+                self.policy_banner.setVisible(True)
+                self.lbl_policy_banner.setText(ip.banner_text)
+                self.btn_policy_trust.setVisible(bool(ip.needs_hw_trust))
+                bg, fg, bdr = (
+                    (t.warn_bg, t.warn_fg, t.warn_border)
+                    if ip.banner_kind == "warn"
+                    else (t.info_bg, t.info_fg, t.info_border)
+                )
+                self.policy_banner.setStyleSheet(
+                    f"QFrame#IdentPolicyBanner {{ background-color:{bg}; border:1px solid {bdr}; border-radius:6px; }}"
+                )
+                self.lbl_policy_banner.setStyleSheet(f"color:{fg}; font-size:11.5px; font-weight:600; border:none; background:transparent;")
+            else:
+                self.policy_banner.setVisible(False)
+        else:
+            can_all = cmd_ok and data_ok
+            can_s1 = cmd_ok and data_ok
+            can_s2 = cmd_ok and data_ok
+            can_s3 = cmd_ok and data_ok and has_s1
+            can_v = cmd_ok and data_ok
+            tip_all = tip_s1 = tip_s2 = tip_s3 = tip_v = ""
+            self.policy_banner.setVisible(False)
+
+        self.btn_run_all.setEnabled(idle and can_all)
+        self.btn_s1.setEnabled(idle and can_s1)
+        self.btn_s2.setEnabled(idle and can_s2)
+        self.btn_s3.setEnabled(idle and can_s3)
+        self.btn_verify.setEnabled(idle and can_v)
+        if tip_all:
+            self.btn_run_all.setToolTip(tip_all)
+        if tip_s1:
+            self.btn_s1.setToolTip(tip_s1)
+        if tip_s2:
+            self.btn_s2.setToolTip(tip_s2)
+        if tip_s3:
+            self.btn_s3.setToolTip(tip_s3)
+        if tip_v:
+            self.btn_verify.setToolTip(tip_v)
+
         self.btn_compare.setEnabled(can_cmp)
         self.btn_compare.setToolTip(cmp_tip)
         self.btn_abort.setVisible(self._running)
@@ -1098,24 +1207,13 @@ class ParamIdentWidget(QWidget):
         self.cfg_frame.setEnabled(idle)
         self.manual_scale_box.setEnabled(idle)
 
-        if not cmd_ok or not data_ok:
-            miss = []
-            if not cmd_ok:
-                miss.append("CMD (Modbus)")
-            if not data_ok:
-                miss.append("DATA (高速遥测)")
-            hint = f"需同时连接 {' + '.join(miss)} 通道以采集 32 B 二进制高速波形"
-            self.btn_run_all.setToolTip(hint)
-            self.btn_s1.setToolTip(hint)
-            self.btn_s2.setToolTip(hint)
-            self.btn_s3.setToolTip(hint)
-            self.btn_verify.setToolTip(hint)
-        elif not has_s1 and can_rot:
-            self.btn_s3.setToolTip("请先执行阶段 ① 静止电阻辨识（阶段 ③ 需用 Rs 扣除定子欧姆压降），或直接点击「▶ 全流程向导辨识」")
-
     def _on_click_verify(self) -> None:
-        can_v_cur = True if self._caps is None else self._caps.ui.avail_verify_cur
-        can_v_spd = True if self._caps is None else self._caps.ui.avail_verify_spd
+        if self._caps is not None:
+            can_v_cur = bool(self._caps.ident_policy.can_verify_cur)
+            can_v_spd = bool(self._caps.ident_policy.can_verify_spd)
+        else:
+            can_v_cur = True
+            can_v_spd = True
         if can_v_cur and can_v_spd:
             self._start_task("verify")
         elif can_v_cur:
@@ -1276,6 +1374,7 @@ class ParamIdentWidget(QWidget):
     def _hide_gate_bar(self) -> None:
         self._clear_gate_buttons()
         self.gate_bar.setVisible(False)
+        self.sig_gate_mirror.emit(False, "", "", ())
 
     def _on_gate_requested(self, title: str, body: str, choices: Any) -> None:
         self._clear_gate_buttons()
@@ -1289,6 +1388,7 @@ class ParamIdentWidget(QWidget):
             self.gate_btn_row.insertWidget(self.gate_btn_row.count() - 1, btn)
             self._gate_buttons.append(btn)
         self.gate_bar.setVisible(True)
+        self.sig_gate_mirror.emit(True, title, body, tuple((str(k), str(l)) for k, l in choices))
 
     def _on_gate_clicked(self, key: str) -> None:
         self._hide_gate_bar()
@@ -1332,8 +1432,14 @@ class ParamIdentWidget(QWidget):
             return
         self._write_param_row(res.rs_param)
         self._write_param_row(res.vdead_param)
-        if self._running and self._active_task in ("all", "stage2") and self._session.stage2_d is None:
+        if self._running and self._active_task in ("all", "stage1_2", "stage2") and self._session.stage2_d is None:
             self._reset_param_rows(("ld", "lq"), "辨识进行中...")
+        self.sig_ident_step_updated.emit(
+            "s1_elec_ident",
+            bool(res.ok),
+            f"{res.rs_param.symbol}={res.rs_param.si_text}, {res.vdead_param.symbol}={res.vdead_param.si_text}",
+            {"has_rs": bool(res.ok), "has_elec": False},
+        )
         self._switch_plot_mode("rs")
 
     def _on_stage2_result(self, res_d: Any, res_q: Any) -> None:
@@ -1343,6 +1449,27 @@ class ParamIdentWidget(QWidget):
             self._write_param_row(res_q.l_param)
         if self._running and self._active_task == "all" and self._session.stage3 is None:
             self._reset_param_rows(("flux", "inertia", "viscous_b", "coulomb_tc"), "辨识进行中...")
+        s1 = self._session.stage1
+        ok_all = bool(
+            (s1 is not None and s1.ok)
+            and isinstance(res_d, pi.Stage2InductanceResult)
+            and res_d.ok
+            and isinstance(res_q, pi.Stage2InductanceResult)
+            and res_q.ok
+        )
+        parts = []
+        if s1 is not None:
+            parts.append(f"Rs={s1.rs_param.si_text}")
+        if isinstance(res_d, pi.Stage2InductanceResult):
+            parts.append(f"Ld={res_d.l_param.si_text}")
+        if isinstance(res_q, pi.Stage2InductanceResult):
+            parts.append(f"Lq={res_q.l_param.si_text}")
+        self.sig_ident_step_updated.emit(
+            "s1_elec_ident",
+            ok_all,
+            ", ".join(parts),
+            {"has_rs": bool(s1 is not None and s1.ok), "has_elec": ok_all},
+        )
         self._switch_plot_mode("rl")
 
     def _on_stage3_result(self, res: Any) -> None:
@@ -1352,6 +1479,12 @@ class ParamIdentWidget(QWidget):
         self._write_param_row(res.inertia_param)
         self._write_param_row(res.viscous_param)
         self._write_param_row(res.coulomb_param)
+        self.sig_ident_step_updated.emit(
+            "s3_mech_ident",
+            bool(res.ok),
+            f"{res.flux_param.symbol}={res.flux_param.si_text}, {res.inertia_param.symbol}={res.inertia_param.si_text}",
+            {"has_mech": bool(res.ok)},
+        )
         self._switch_plot_mode("mech")
 
     def _on_verify_cur_result(self, res: Any) -> None:
@@ -1360,12 +1493,31 @@ class ParamIdentWidget(QWidget):
         self._write_param_row(res.row_item)
         if self._running and self._active_task == "verify" and self._session.verify_spd is None:
             self._reset_param_rows(("verify_spd",), "测试进行中...")
+        if self._active_task == "verify_cur":
+            self.sig_ident_step_updated.emit(
+                "s4_cl_verify_compare",
+                bool(res.ok),
+                f"电流环 {res.row_item.si_text}",
+                {"has_cl_verify": bool(res.ok)},
+            )
         self._switch_plot_mode("cl_cur")
 
     def _on_verify_spd_result(self, res: Any) -> None:
         if not isinstance(res, pi.ClosedLoopSpdVerifyResult):
             return
         self._write_param_row(res.row_item)
+        vc = self._session.verify_cur
+        ok_all = bool(res.ok and (vc is None or vc.ok))
+        parts = []
+        if vc is not None:
+            parts.append(f"fc_id={vc.row_item.si_text}")
+        parts.append(f"{res.row_item.symbol}={res.row_item.si_text}")
+        self.sig_ident_step_updated.emit(
+            "s4_cl_verify_compare",
+            ok_all,
+            ", ".join(parts),
+            {"has_cl_verify": ok_all},
+        )
         self._switch_plot_mode("cl_spd")
 
     def _render_comparison_table(self, report: pi.ParamCompareReport) -> None:
@@ -1629,9 +1781,12 @@ class ParamIdentWidget(QWidget):
 
     def _on_stage_status(self, text: str) -> None:
         self.lbl_stage_status.setText(text)
+        self.sig_live_mirror.emit(text)
 
     def _on_live_telem(self, text: str) -> None:
         self.lbl_live_telem.setText(text)
+        if text:
+            self.sig_live_mirror.emit(text)
 
     def _on_task_finished(self, ok: bool, msg: str) -> None:
         self._log_flush_timer.stop()

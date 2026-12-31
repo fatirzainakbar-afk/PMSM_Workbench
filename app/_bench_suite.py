@@ -112,6 +112,68 @@ class BenchRunner(BenchStaticCasesMixin, BenchMotionCasesMixin, BenchRunnerBase)
             elif grp == "fault":
                 self.run_case("F01_ext_fault", "fault", "外部故障注入与冷却复位监听", self._f01_external_fault_monitor)
 
+    def run_pipeline_targets(self, targets: list[str]) -> None:
+        """按 Tab 4 自适应流水线的单步/多步目标执行（100% 复用现有用例，零算法重复）。"""
+        assert self.snap is not None
+        for tgt in targets:
+            if self.ui is not None:
+                if self.ui.check_abort() is not None:
+                    raise bc.UserQuitError()
+                self.ui.on_stage(tgt)
+            if tgt == "static":
+                self.run_groups(["static"])
+            elif tgt == "passive_nvm":
+                sub = ["passive"]
+                if self.sys_ident is None or self.sys_ident.chan_caps == 0 or self.sys_ident.has_sys_nvm:
+                    sub.append("nvm")
+                self.run_groups(sub)
+            elif tgt == "o01_polarity":
+                if not self.ensure_base_preflight():
+                    self.record_direct("O01_lock_polarity", "calib", "LOCK_AXIS 电流极性核验", "BLOCKED", "前置停机基线未通过")
+                    return
+                self.ensure_safety_clearance()
+                st = self.run_case("O01_lock_polarity", "calib", "LOCK_AXIS 三矢量电流采样极性检查", self._o01_lock_polarity)
+                if st in ("FAIL", "ABORT"):
+                    return
+            elif tgt == "o02_wiring":
+                if not self.ensure_base_preflight():
+                    self.record_direct("O02_open_volt", "calib", "开环拖转与传感接线核验", "BLOCKED", "前置停机基线未通过")
+                    return
+                self.ensure_safety_clearance()
+                st = self.run_case(
+                    "O02_open_volt",
+                    "calib",
+                    "开环拖转传感接线与转向判别",
+                    lambda: self._o02_open_volt_check(allow_reversed=True),
+                )
+                if st in ("FAIL", "ABORT"):
+                    return
+            elif tgt == "o03_calib":
+                if not self.ensure_base_preflight():
+                    self.record_direct("O03_sensor_calib", "calib", "传感器在线标定", "BLOCKED", "前置停机基线未通过")
+                    return
+                self.ensure_safety_clearance()
+                st = self.run_case("O03_sensor_calib", "calib", "传感器极性与相序在线标定", self._o03_sensor_calib)
+                if st in ("FAIL", "ABORT"):
+                    return
+            elif tgt == "o03_o04_sym":
+                if not self.ensure_base_preflight():
+                    self.record_direct("O04_voltage_sym", "openloop", "有角换相对称认证", "BLOCKED", "前置停机基线未通过")
+                    return
+                self.ensure_safety_clearance()
+                st3 = self.run_case("O03_run_gate", "openloop", "开环运行态写参数与 NVM 门禁", self._o03_run_gate)
+                if st3 == "ABORT":
+                    return
+                st4 = self.run_case("O04_voltage_sym", "openloop", "VOLTAGE ±Uq 双向换相对称认证", self._o04_voltage_verify)
+                if st4 in ("FAIL", "ABORT"):
+                    return
+            elif tgt == "torque":
+                self.run_torque_group()
+            elif tgt == "closedloop":
+                self.run_closedloop_group()
+            else:
+                self.run_groups([tgt])
+
 
 # ============================================================
 # 分组解析、安全前置补齐与 CLI 入口

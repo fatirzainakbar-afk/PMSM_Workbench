@@ -379,6 +379,9 @@ class BaseExperiment(ABC):
     order: int = 100
     summary: str = ""
     requires_motion: bool = True
+    required_modes: tuple[int, ...] = ()      # 声明所需控制模式 (mt.CTRL_MODE_*)；空元组表示按 check_support 判定
+    writes_od_params: bool = False            # True 表示实验会写入域 2/3 业务对象字典，OD 指纹不匹配时强制拦截
+    requires_aligned_sensor: bool | None = None  # None 时默认跟随 requires_motion
     default_tag: str = "exp"
 
     def canonical_exp_code(self) -> str:

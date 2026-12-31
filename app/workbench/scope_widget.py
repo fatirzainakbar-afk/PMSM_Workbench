@@ -621,7 +621,7 @@ class ScopeWidget(QWidget):
         self.cb_preset.blockSignals(False)
 
     def apply_capabilities(self, caps: Any) -> None:
-        """按统一 SessionCapabilities 裁剪示波器遥测源与分频工具条（无 DATA_TELEM 能力时彻底隐出）。"""
+        """按统一五源策略快照投影示波器通道态、扩展遥测组 (0xFE2E bit1) 与工具条显隐。"""
         ui = caps.ui
         ident = getattr(caps, "identity", None)
         prof = getattr(ui, "board_profile", None)
@@ -630,6 +630,7 @@ class ScopeWidget(QWidget):
             or (str(getattr(prof, "board_tag", "") or "").strip() if prof is not None else "")
         )
         self._fw_has_data_telem = bool(caps.engine.fw_has_data_telem)
+        self.set_link_state(int(caps.links.link_mask))
         self.set_board_caps(
             foc_freq_hz=ui.foc_freq_hz,
             has_bin32=ui.has_bin32,

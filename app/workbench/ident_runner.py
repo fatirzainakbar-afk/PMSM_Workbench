@@ -1058,6 +1058,15 @@ class ParamIdentRunner:
                 rd, rq = self._exec_stage2_inductance(r1)
                 return (rd.ok and rq.ok), f"阶段 2 完成 — {rd.l_param.symbol}={rd.l_param.si_text}, {rq.l_param.symbol}={rq.l_param.si_text}"
 
+            if task == "stage1_2":
+                r1 = self._exec_stage1_rs()
+                rd, rq = self._exec_stage2_inductance(r1)
+                return (
+                    r1.ok and rd.ok and rq.ok,
+                    f"电气参数辨识完成 — {r1.rs_param.symbol}={r1.rs_param.si_text}, "
+                    f"{rd.l_param.symbol}={rd.l_param.si_text}, {rq.l_param.symbol}={rq.l_param.si_text}",
+                )
+
             if task == "stage3":
                 if self._sess.stage1 is None or not self._sess.stage1.ok:
                     raise IdentAbortError("请先执行阶段 1（静止电阻辨识），阶段 3 需使用 Rs 扣除定子欧姆压降")

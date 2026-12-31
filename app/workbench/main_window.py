@@ -85,12 +85,8 @@ from workbench.theme import (  # noqa: E402
     detect_system_theme,
     set_current_theme,
 )
+from workbench.trust_cache import DeviceTrustCache  # noqa: E402
 from workbench.ui_utils import (  # noqa: E402
-    LINK_CMD,
-    LINK_DATA,
-    LINK_LOG,
-    LINK_NONE,
-    LinkGateManager,
     NoWheelFilter,
     diagnose_write_rejection,
 )
@@ -305,7 +301,7 @@ class MainWindow(QMainWindow):
                 hints.colorSchemeChanged.connect(self._on_system_color_scheme_changed)
                 self._theme_hooked = True
 
-        self._link_gate = LinkGateManager()
+        self.trust_cache = DeviceTrustCache()
         self.modbus = ModbusService()
         self.modbus.set_link_lost_handler(lambda err: self.sig_cmd_unplugged.emit(err))
         self.telem = LiveTelemetryEngine(
@@ -339,6 +335,7 @@ class MainWindow(QMainWindow):
         self._telem_dormant_div: int = 1
         self._board_identity: bc.SysIdentity | None = None
         self._board_profile: op.OdProfile | None = None
+        self._board_profile_status_kind: str = "none"
         self._session_caps: SessionCapabilities = default_offline_capabilities()
         self._avail_panels: dict[str, bool] = {"scope": False, "quick": False, "cli": False, "log": False}
 
@@ -364,7 +361,7 @@ class MainWindow(QMainWindow):
         self._status_timer.timeout.connect(self._on_status_tick)
 
         self._build_ui()
-        self._setup_link_gates()
+        self._refresh_link_gates()
         self._setup_shortcuts()
         self.apply_theme(current_theme().mode)
 
@@ -400,6 +397,7 @@ class MainWindow(QMainWindow):
         self.channel_bar.sig_estop_clicked.connect(self._on_estop)
         self.channel_bar.sig_ports_updated.connect(self._on_ports_updated)
         self.channel_bar.sig_discover_busy_changed.connect(self._on_discover_busy_changed)
+        self.channel_bar.sig_trust_badge_clicked.connect(self._on_trust_badge_clicked)
         root.addWidget(self.channel_bar)
 
         # 兼容既有属性别名（方便测试脚本与外部调用直接访问）
@@ -440,13 +438,16 @@ class MainWindow(QMainWindow):
         self.studio_tab.sig_status.connect(lambda m: self.statusBar().showMessage(m))
         self.studio_tab.sig_open_npz.connect(self._on_open_npz_in_cockpit)
         self.studio_tab.sig_queue_finished.connect(self._on_studio_finished)
-        self.studio_tab.sig_plugins_changed.connect(lambda _n: self._sync_channel_driven_ui())
+        self.studio_tab.sig_plugins_changed.connect(lambda _n: self._recompute_capabilities())
+        self.studio_tab.sig_request_trust_hw.connect(self._on_global_trust_hw_enable)
+        self.studio_tab.sig_jump_to_bench.connect(lambda: self._on_trust_badge_clicked("bench"))
         self.tabs.addTab(self.studio_tab, "自动化实验")
 
-        self.bench_tab = BenchWidget(self.modbus, self.telem)
+        self.bench_tab = BenchWidget(self.modbus, self.telem, trust_cache=self.trust_cache)
         self.bench_tab.sig_status.connect(lambda m: self.statusBar().showMessage(m))
         self.bench_tab.sig_finished.connect(self._on_bench_finished)
         self.bench_tab.sig_running_changed.connect(lambda _r: self._recompute_capabilities())
+        self.bench_tab.sig_trust_changed.connect(self._recompute_capabilities)
         self.tabs.addTab(self.bench_tab, "标定与验收")
 
         self.generic_tab = GenericSerialWidget(owner_lookup=self.channel_bar.active_port_owner)
@@ -646,24 +647,17 @@ class MainWindow(QMainWindow):
     # =========================================================================
     # 通道门控、主题切换与动态界面显隐
     # =========================================================================
-    def _setup_link_gates(self) -> None:
-        self._link_gate.bind(self.quick_rail, LINK_CMD, active_tooltip="")
-        self._link_gate.bind_callback(self.scope_tab.set_link_state)
-        self._link_gate.bind_callback(self.od_tab.set_link_state)
-        self._link_gate.bind_callback(self.cli_widget.set_link_state)
-        self._link_gate.bind_callback(self.studio_tab.set_link_state)
-        self._link_gate.bind_callback(lambda mask: self.bench_tab.set_cmd_linked(bool(mask & LINK_CMD)))
-        self._refresh_link_gates()
+    def _on_trust_badge_clicked(self, target_tab: str) -> None:
+        if target_tab == "od" and self.tabs.isTabVisible(self.tabs.indexOf(self.od_tab)):
+            self.tabs.setCurrentWidget(self.od_tab)
+        elif self.tabs.isTabVisible(self.tabs.indexOf(self.bench_tab)):
+            self.bench_tab.sub_tabs.setCurrentIndex(0)
+            self.tabs.setCurrentWidget(self.bench_tab)
 
-    def _current_link_mask(self) -> int:
-        mask = LINK_NONE
-        if self.modbus.is_connected():
-            mask |= LINK_CMD
-        if self.telem.is_connected():
-            mask |= LINK_DATA
-        if self.log_ser.is_connected():
-            mask |= LINK_LOG
-        return mask
+    def _on_global_trust_hw_enable(self) -> None:
+        self.trust_cache.set_hw_trusted_override(True)
+        self._recompute_capabilities()
+        self.statusBar().showMessage("✓ 已开启「信任已标定硬件」（熟台架模式），Tab 3/4 实证信任门禁已放行")
 
     def _sync_status_timer(self) -> None:
         """按需启停 200 ms 状态轮询定时器（CMD 与 DATA 均离线时彻底停止，零后台唤醒）。"""
@@ -675,9 +669,7 @@ class MainWindow(QMainWindow):
             self._status_timer.stop()
 
     def _refresh_link_gates(self) -> None:
-        mask = self._current_link_mask()
-        self._link_gate.update(mask)
-        if not (mask & LINK_CMD):
+        if not self.modbus.is_connected():
             self._reset_offline_state()
         self._recompute_capabilities()
         self._sync_status_timer()
@@ -691,11 +683,13 @@ class MainWindow(QMainWindow):
         self._last_seen_epoch = None
         self._reboot_in_progress = False
         self._board_identity = None
+        self._board_profile_status_kind = "none"
+        self.trust_cache.on_disconnected()
         self.channel_bar.reset_offline_pills()
         self.quick_rail.set_fault_active(False)
 
     def _recompute_capabilities(self) -> SessionCapabilities:
-        """统一能力解析与广播中枢：同时驱动 L1 内部通信链路门控与 L3 全部视图组件显隐。"""
+        """五源统一全局策略解析与广播中枢：同时驱动 L1 总线硬门控与 L3 全部视图组件显隐。"""
         links = LinkSnapshot(
             cmd_connected=self.modbus.is_connected(),
             data_connected=self.telem.is_connected(),
@@ -707,16 +701,27 @@ class MainWindow(QMainWindow):
             studio_running=self.studio_tab.is_running(),
             bench_running=self.bench_tab.is_running(),
         )
-        caps = resolve_session_capabilities(links, self._board_identity, self._board_profile)
+        caps = resolve_session_capabilities(
+            links,
+            self._board_identity,
+            self._board_profile,
+            profile_status_kind=self._board_profile_status_kind,
+            trust_cache=self.trust_cache,
+            experiments=self.studio_tab.experiments(),
+            live_state=self._last_state,
+            live_quiescent=self._last_quiescent,
+            live_fault=self._last_fault,
+        )
         self._session_caps = caps
 
-        # 1. 注入 L1 通信引擎能力门控（未声明能力在发出 Modbus 帧前直接静默断链）
+        # 1. 注入 L1 通信引擎全局硬门控（未声明能力 / 0U 闭环 / OD 指纹只读在发帧前直接拦截）
         self.modbus.apply_capabilities(caps)
 
-        # 2. 投影 L3 顶栏、页签、监控面板与各子控件
+        # 2. 单源广播投影至顶栏、Tab 1/2/3/4 全部组件（已撤除双轨 LinkGateManager）
         ui = caps.ui
         self.channel_bar.apply_capabilities(caps)
         self.quick_rail.apply_capabilities(caps)
+        self.cli_widget.apply_capabilities(caps)
         self.od_tab.apply_capabilities(caps)
         self.scope_tab.apply_capabilities(caps)
         self.studio_tab.apply_capabilities(caps, self._board_profile)
@@ -811,10 +816,15 @@ class MainWindow(QMainWindow):
         self._board_identity = ident
         self._last_sensor_type = ident.sensor_type
 
-        prof = op.auto_discover_profile(
-            ident.board_tag_str,
-            ident.od_schema_hash,
-            ext_profile_id=ident.ext_profile_id_str,
+        allow_ext_od = (not ident.has_ext_manifest) or ident.has_ext_od_profile
+        prof = (
+            op.auto_discover_profile(
+                ident.board_tag_str,
+                ident.od_schema_hash,
+                ext_profile_id=ident.ext_profile_id_str,
+            )
+            if allow_ext_od
+            else None
         )
         if prof is not None:
             allow, pkind, pmsg = op.verify_profile_against_board(
@@ -826,15 +836,20 @@ class MainWindow(QMainWindow):
                 prof = None
                 pkind = "none"
                 pmsg = f"未找到匹配 {ident.board_tag_str} ({ident.od_schema_hash_hex}) 的描述文件，请点击「载入描述文件」"
+        elif not allow_ext_od:
+            pkind = "none"
+            pmsg = "当前固件未声明外部对象字典扩展 (0xFE2E bit0=0)，以纯固定核心模式运行"
         else:
             pkind = "none"
             pmsg = f"未自动找到 {ident.board_tag_str} ({ident.od_schema_hash_hex}) 的 od_profile.json，请点击「载入描述文件」"
 
         self._board_profile = prof
+        self._board_profile_status_kind = pkind
         self.od_tab.apply_identity(ident)
         evaluated = self.od_tab.apply_profile(prof, status_kind=pkind, status_msg=pmsg)
         self.cli_widget.apply_profile(prof, evaluated)
         self.channel_bar.refresh_identity_header(ident, prof)
+        self.bench_tab.on_cmd_connected(ident)
         self.bench_tab.apply_identity(ident)
         self._apply_channel_capabilities(ident)
         if ident.foc_freq_hz > 0:
@@ -944,8 +959,10 @@ class MainWindow(QMainWindow):
             self.channel_bar.cancel_post_reboot_reconnect()
         self._clear_telem_dormant()
         self._board_profile = None
+        self._board_profile_status_kind = "none"
         self.cli_widget.apply_profile(None)
         self.od_tab.apply_profile(None)
+        self.bench_tab.on_cmd_disconnected()
 
     def _on_data_connected(self) -> None:
         if self.modbus.is_connected() and not self._reboot_in_progress:
@@ -992,6 +1009,7 @@ class MainWindow(QMainWindow):
 
     def _on_od_profile_changed(self, prof: Any) -> None:
         self._board_profile = prof if isinstance(prof, op.OdProfile) else None
+        self._board_profile_status_kind = str(getattr(self.od_tab, "_profile_status_kind", "ok" if self._board_profile is not None else "none"))
         evaluated = self.od_tab.current_evaluated_entries()
         self.cli_widget.apply_profile(self._board_profile, evaluated)
         self._apply_channel_capabilities(self._board_identity)
@@ -1211,6 +1229,7 @@ class MainWindow(QMainWindow):
             return
         sample: bc.Zone0Sample | None = bundle.get("zone0")
         if sample is not None:
+            policy_dirty = False
             if sample.od_epoch > 0 and self._last_seen_epoch is not None and sample.od_epoch != self._last_seen_epoch:
                 if sample.od_epoch < self._last_seen_epoch:
                     self.od_tab.prepare_for_reboot()
@@ -1219,14 +1238,22 @@ class MainWindow(QMainWindow):
                     self._sync_board_controls_async()
                     if not self.bench_tab.is_running():
                         self.bench_tab.invalidate_closed_loop_state("检测到板卡复位重启")
+                        self.bench_tab.on_od_epoch_changed(sample.od_epoch)
+                        policy_dirty = True
                 elif not self.bench_tab.is_running():
                     self.bench_tab.invalidate_closed_loop_state("检测到固件对象字典参数修改")
+                    self.bench_tab.on_od_epoch_changed(sample.od_epoch)
+                    policy_dirty = True
             if sample.od_epoch > 0:
                 self._last_seen_epoch = sample.od_epoch
 
             self._last_state = sample.state
             self._last_quiescent = sample.quiescent
             self._last_fault = sample.fault
+            if self.trust_cache.update_live_status_flags(sample.status_flags):
+                policy_dirty = True
+            if policy_dirty:
+                self._recompute_capabilities()
             self.od_tab.update_live_gate(
                 state=sample.state,
                 quiescent=sample.quiescent,
@@ -1481,6 +1508,8 @@ class MainWindow(QMainWindow):
         self._reboot_in_progress = True
         self.od_tab.prepare_for_reboot()
         self.bench_tab.invalidate_closed_loop_state("检测到板卡软复位")
+        self.bench_tab.on_soft_reset()
+        self._recompute_capabilities()
         self._last_studio_epoch = None
         self._last_seen_epoch = None
         self.statusBar().showMessage("⏳ 板卡正在软复位，等待重启并重新同步参数...")
@@ -1553,6 +1582,8 @@ class MainWindow(QMainWindow):
             return f"sync {val32}"
         if addr == mt.REG_SPD_TARGET:
             return f"spd {mt.u32_to_s32(val32) / 65536.0:+.3f}"
+        if addr == mt.REG_OPEN_STEP:
+            return f"w32 0x0118 {mt.u32_to_s32(val32)}"
         return f"w32 0x{addr:04X} {val32}"
 
     def _mb_write(self, addr: int, val32: int, label: str) -> bool:

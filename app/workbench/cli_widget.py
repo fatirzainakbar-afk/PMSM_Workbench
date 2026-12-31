@@ -348,6 +348,10 @@ class ModbusCliWidget(QWidget):
             return val
         return mt.parse_reg_ref(token)
 
+    def apply_capabilities(self, caps: Any) -> None:
+        """按统一五源策略快照同步 CLI 快捷按钮通道使能态。"""
+        self.set_link_state(int(caps.links.link_mask))
+
     def set_link_state(self, link_mask: int) -> None:
         """按 CMD 建链态门控板卡查询快捷按钮（本地 help/regs/cls 始终可用）。"""
         has_cmd = bool(link_mask & LINK_CMD)

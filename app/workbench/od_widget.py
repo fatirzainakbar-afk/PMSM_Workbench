@@ -678,10 +678,16 @@ class OdParamsWidget(QWidget):
         return True
 
     def apply_capabilities(self, caps: Any) -> None:
-        """按统一 SessionCapabilities 投影参数配置页按钮显隐与纯 RAM / NVM 展示模式。"""
+        """按统一五源策略快照投影参数配置页链接态、NVM/Reset 显隐与 0xFE2E bit0 扩展 OD 状态。"""
         ui = caps.ui
         self._cap_has_nvm = bool(ui.show_nvm_save_btn)
         self._cap_has_reset = bool(ui.show_soft_reset_btn)
+        self.set_link_state(int(caps.links.link_mask))
+        ext = getattr(caps, "ext", None)
+        if ext is not None and caps.links.cmd_connected and (not ext.allow_ext_od) and self._profile is None:
+            self._profile_status_kind = "none"
+            self._profile_status_msg = "当前固件未声明外部对象字典扩展 (0xFE2E bit0=0)，已按纯固定核心模式运行"
+            self._refresh_profile_banner()
         self._update_row_permissions()
         if self._cmd_connected:
             self._refresh_nvm_badge(od_epoch=self._last_epoch, nvm_state=self._last_nvm_word)

@@ -216,6 +216,33 @@ class BenchRunnerBase:
         self.results: list[bc.CaseResult] = []
         self.calib_macros_text: str = ""
 
+    def seed_from_trust(self, seed: dict[str, Any] | None) -> None:
+        """从上位机会话信任缓存注入已验证的硬件令牌与探压/拖转上下文（供单步或续跑无缝衔接）。"""
+        if not seed:
+            return
+        if seed.get("base_ok"):
+            self.cert.base_ok = True
+        if seed.get("cur_polarity_ok"):
+            self.cert.cur_polarity_ok = True
+        if seed.get("open_volt_ok"):
+            self.cert.open_volt_ok = True
+        if seed.get("commutation_ok"):
+            self.cert.commutation_ok = True
+        if seed.get("torque_ok"):
+            self.cert.torque_ok = True
+        if seed.get("hw_gate_bypassed"):
+            self.cert.hw_gate_bypassed = True
+        u_safe = seed.get("probed_u_safe_pu")
+        if u_safe is not None and float(u_safe) > 0.0:
+            self.probed_u_safe_pu = float(u_safe)
+        if seed.get("open_curr_verified") is not None:
+            self.open_curr_verified = bool(seed["open_curr_verified"])
+        if seed.get("dir_sign") is not None:
+            self.dir_sign = int(seed["dir_sign"])
+        pr = seed.get("measured_pole_ratio")
+        if pr is not None and float(pr) > 0.0:
+            self.measured_pole_ratio = float(pr)
+
     def has_cap(self, mask: int) -> bool:
         return self.snap is not None and (self.snap.caps & mask) == mask
 

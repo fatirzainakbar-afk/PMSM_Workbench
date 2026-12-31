@@ -47,11 +47,14 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 import _bench_comm as bc  # noqa: E402
-from workbench.capabilities import SessionCapabilities  # noqa: E402
+import _modbus_core as mt  # noqa: E402
+from workbench.capabilities import SessionCapabilities, default_offline_capabilities  # noqa: E402
 from workbench.comm_hub import ModbusService  # noqa: E402
 from workbench.live_engine import LiveTelemetryEngine  # noqa: E402
 from workbench.param_ident_widget import ParamIdentWidget  # noqa: E402
+from workbench.pipeline_pane import CommissionPipelinePane  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
+from workbench.trust_cache import DeviceTrustCache  # noqa: E402
 from workbench.ui_utils import (  # noqa: E402
     FlowLayout,
     ManualNumberEdit,
@@ -79,12 +82,16 @@ class _QtBenchUIAdapter:
 
     def __init__(self, widget: _BenchSuitePane) -> None:
         self._w = widget
+        self._runner_ref: Any = None
         self._abort_evt = threading.Event()
         self._abort_reason = "用户触发急停/中止"
         self._early_done_evt = threading.Event()
         self._prompt_evt = threading.Event()
         self._prompt_answer = "q"
         self._prompt_lock = threading.Lock()
+
+    def attach_runner(self, runner: Any) -> None:
+        self._runner_ref = runner
 
     def trigger_abort(self, reason: str = "用户触发急停/中止") -> None:
         self._abort_reason = reason
@@ -108,7 +115,18 @@ class _QtBenchUIAdapter:
         self._w.sig_case_start.emit(case_id, group, title)
 
     def on_case_done(self, res: bc.CaseResult) -> None:
+        meta: dict[str, Any] = {}
+        r = self._runner_ref
+        if r is not None:
+            meta = {
+                "probed_u_safe_pu": getattr(r, "probed_u_safe_pu", None),
+                "open_curr_verified": getattr(r, "open_curr_verified", None),
+                "dir_sign": getattr(r, "dir_sign", None),
+                "measured_pole_ratio": getattr(r, "measured_pole_ratio", None),
+                "calib_macros_text": getattr(r, "calib_macros_text", ""),
+            }
         self._w.sig_case_done.emit(res)
+        self._w.sig_case_trust_meta.emit(res, meta)
 
     def on_live_status(self, text: str) -> None:
         self._w.sig_live_status.emit(text)
@@ -163,6 +181,11 @@ class _BenchSuitePane(QWidget):
     sig_status = Signal(str)
     sig_finished = Signal(bool, str)  # all_ok, summary
     sig_running_changed = Signal(bool)
+    sig_case_trust_meta = Signal(object, object)          # CaseResult, meta dict
+    sig_gate_mirror = Signal(bool, str, str, object, bool)  # active, title, body, choices, is_motion
+    sig_passive_mirror = Signal(bool, str)
+    sig_live_mirror = Signal(str)
+    sig_macros_mirror = Signal(str)
 
     # 内部工作线程 → UI 线程信号
     sig_log = Signal(str)
@@ -180,10 +203,14 @@ class _BenchSuitePane(QWidget):
         modbus: ModbusService,
         telem: LiveTelemetryEngine | None = None,
         parent: QWidget | None = None,
+        *,
+        trust_cache: DeviceTrustCache | None = None,
     ) -> None:
         super().__init__(parent)
         self._modbus = modbus
         self._telem = telem
+        self._trust_cache = trust_cache
+        self._caps: SessionCapabilities | None = None
         self._cmd_linked = False
         self._ident: bc.SysIdentity | None = None
         self._manual_pp_board_key: tuple[int, int] | None = None
@@ -367,6 +394,7 @@ class _BenchSuitePane(QWidget):
         self.ed_custom.setPlaceholderText("逗号分组: static,passive,nvm,openloop,calib,torque,closedloop,fault")
         self.ed_custom.setMinimumWidth(150)
         self.ed_custom.setVisible(False)
+        self.ed_custom.textChanged.connect(lambda _t: self._refresh_action_buttons())
         top.addWidget(self.ed_custom)
 
         self.btn_params = QPushButton("测试参数")
@@ -376,6 +404,10 @@ class _BenchSuitePane(QWidget):
 
         self.lbl_mode_hint = QLabel("单口 CMD 模式")
         top.addWidget(self.lbl_mode_hint)
+
+        self.lbl_trust_hint = QLabel("")
+        self.lbl_trust_hint.setVisible(False)
+        top.addWidget(self.lbl_trust_hint)
 
         self.btn_start = QPushButton("▶ 开始验收")
         self.btn_start.setMinimumWidth(94)
@@ -486,6 +518,17 @@ class _BenchSuitePane(QWidget):
         self.sp_iq_guard = _dspin(0.05, 1.00, 0.30, 0.05, 2)
         _add_p_pair("过流护栏(PU):", self.sp_iq_guard)
         root.addWidget(self.params_frame)
+
+        # --- 2b. 全局策略门控提示条（当前所选预设被 0U/能力策略锁定时高亮提示）---
+        self.policy_banner = QFrame()
+        self.policy_banner.setObjectName("BenchPolicyBanner")
+        self.policy_banner.setVisible(False)
+        pbl = QHBoxLayout(self.policy_banner)
+        pbl.setContentsMargins(10, 5, 10, 5)
+        self.lbl_policy_banner = QLabel("")
+        self.lbl_policy_banner.setWordWrap(True)
+        pbl.addWidget(self.lbl_policy_banner, 1)
+        root.addWidget(self.policy_banner)
 
         # --- 3. 非阻塞页内安全门控确认条（默认隐藏，等待人工确认时亮起）---
         self.gate_bar = QFrame()
@@ -639,10 +682,54 @@ class _BenchSuitePane(QWidget):
         self.lbl_gate_title.setStyleSheet(f"font-weight:700; font-size:13px; color:{fg}; border:none;")
         self.lbl_gate_body.setStyleSheet(f"color:{t.text_primary}; font-size:12px; border:none;")
 
+    def apply_capabilities(self, caps: SessionCapabilities) -> None:
+        """消费五源统一策略快照：同步连接态、预设门禁（0U/无感拦截）与缓存状态提示。"""
+        self._caps = caps
+        self.set_cmd_linked(bool(caps.links.cmd_connected))
+        if caps.identity is not None:
+            self.apply_identity(caps.identity)
+        self._refresh_preset_labels()
+        self._refresh_action_buttons()
+
+    def _refresh_preset_labels(self) -> None:
+        presets = self._caps.bench_presets if self._caps is not None else {}
+        model = self.cb_preset.model()
+        for i, (key, base_lbl, _desc) in enumerate(_PRESET_ITEMS):
+            if i >= self.cb_preset.count():
+                break
+            pa = presets.get(key)
+            if pa is not None and (not pa.allowed) and self._cmd_linked:
+                self.cb_preset.setItemText(i, f"{base_lbl}  [🔒已锁定]")
+                self.cb_preset.setItemData(i, pa.reason, Qt.ItemDataRole.ToolTipRole)
+            else:
+                self.cb_preset.setItemText(i, base_lbl)
+                self.cb_preset.setItemData(i, pa.reason if pa is not None else "", Qt.ItemDataRole.ToolTipRole)
+            if model is not None and hasattr(model, "item"):
+                it = model.item(i)
+                if it is not None:
+                    it.setEnabled(True)
+
+    def _current_preset_allowed(self) -> tuple[bool, str]:
+        if not self._cmd_linked:
+            return False, "请先连接顶部 CMD (Modbus) 串口"
+        if self._caps is None:
+            return True, ""
+        key = str(self.cb_preset.currentData() or "static")
+        if key == "custom":
+            raw_tokens = [x.strip() for x in self.ed_custom.text().split(",") if x.strip()]
+            return self._caps.check_bench_groups(raw_tokens)
+        pa = self._caps.bench_presets.get(key)
+        if pa is not None and not pa.allowed:
+            return False, pa.reason
+        return True, ""
+
     def _refresh_action_buttons(self) -> None:
-        can_start = self._cmd_linked and (not self._running)
+        t = current_theme()
+        preset_ok, preset_reason = self._current_preset_allowed()
+        can_start = self._cmd_linked and preset_ok and (not self._running)
         self.btn_start.setVisible(not self._running)
         self.btn_start.setEnabled(can_start)
+        self.btn_start.setToolTip("" if can_start else preset_reason)
         self.btn_abort.setVisible(self._running)
         self.btn_abort.setEnabled(self._running)
         has_report = bool(self._results or self._log_chunks)
@@ -653,9 +740,34 @@ class _BenchSuitePane(QWidget):
         self.params_frame.setEnabled(not self._running)
         self.manual_pp_box.setEnabled(not self._running)
 
+        if self._cmd_linked and (not preset_ok) and preset_reason:
+            self.policy_banner.setVisible(True)
+            self.lbl_policy_banner.setText(f"🔒 {preset_reason}")
+            self.policy_banner.setStyleSheet(
+                f"QFrame#BenchPolicyBanner {{ background-color:{t.warn_bg}; border:1px solid {t.warn_border}; border-radius:6px; }}"
+            )
+            self.lbl_policy_banner.setStyleSheet(f"color:{t.warn_fg}; font-size:11.5px; font-weight:600; border:none; background:transparent;")
+        else:
+            self.policy_banner.setVisible(False)
+
+        if self._cmd_linked and self._caps is not None and self._caps.trust_header.visible:
+            hdr = self._caps.trust_header
+            seed = self._trust_cache.export_bench_seed() if self._trust_cache is not None else {}
+            u_s = f" · U_safe={seed['probed_u_safe_pu']:.3f} PU" if seed.get("probed_u_safe_pu") else ""
+            self.lbl_trust_hint.setText(f"{hdr.badge_text}{u_s}")
+            self.lbl_trust_hint.setToolTip(hdr.tooltip)
+            self.lbl_trust_hint.setStyleSheet(
+                f"background-color:{t.info_bg}; color:{t.info_fg}; border:1px solid {t.info_border}; "
+                f"border-radius:4px; padding:1px 7px; font-size:11px; font-weight:600;"
+            )
+            self.lbl_trust_hint.setVisible(True)
+        else:
+            self.lbl_trust_hint.setVisible(False)
+
     def _on_preset_changed(self) -> None:
         key = str(self.cb_preset.currentData() or "static")
         self.ed_custom.setVisible(key == "custom")
+        self._refresh_action_buttons()
 
     # =========================================================================
     # 启动与后台执行
@@ -663,18 +775,6 @@ class _BenchSuitePane(QWidget):
     def _on_start_clicked(self) -> None:
         if self._running:
             return
-        if not self._modbus.is_connected():
-            QMessageBox.warning(self, "未连接 CMD", "请先在顶部连接 CMD (Modbus) 串口。")
-            return
-        if self._modbus.experiment_active:
-            QMessageBox.warning(self, "总线占用", "自动化实验正在执行队列，请等待其结束或急停后再启动标定与验收。")
-            return
-
-        drv = self._modbus.driver()
-        if drv is None:
-            QMessageBox.warning(self, "驱动未就绪", "Modbus 驱动实例为空，请重新连接 CMD 串口。")
-            return
-
         import _bench_suite as bs  # 按需延迟导入，降低软件冷启动开销
 
         key = str(self.cb_preset.currentData() or "static")
@@ -684,10 +784,57 @@ class _BenchSuitePane(QWidget):
         except ValueError as exc:
             QMessageBox.warning(self, "分组参数错误", str(exc))
             return
+        if self._caps is not None:
+            ok_g, err_g = self._caps.check_bench_groups(groups)
+            if not ok_g:
+                QMessageBox.warning(self, "受设备能力策略拦截", err_g)
+                return
+        self._launch_bench_worker(groups=groups, pipeline_targets=None, auto_prepended=auto_prepended)
+
+    def start_pipeline_targets(self, targets: list[str], *, title: str = "") -> bool:
+        """供 Tab 4 自适应向导按单步/子链启动台架用例，自动注入会话信任缓存。"""
+        if self._running or not targets:
+            return False
+        return self._launch_bench_worker(groups=[], pipeline_targets=list(targets), auto_prepended=False, title_override=title)
+
+    def resolve_external_gate(self, key: str) -> None:
+        self._on_gate_button_clicked(key)
+
+    def trigger_external_passive_done(self) -> None:
+        self._on_passive_early_done()
+
+    def _launch_bench_worker(
+        self,
+        *,
+        groups: list[str],
+        pipeline_targets: list[str] | None,
+        auto_prepended: bool,
+        title_override: str = "",
+    ) -> bool:
+        if self._running:
+            return False
+        if not self._modbus.is_connected():
+            QMessageBox.warning(self, "未连接 CMD", "请先在顶部连接 CMD (Modbus) 串口。")
+            return False
+        if self._modbus.experiment_active:
+            QMessageBox.warning(self, "总线占用", "自动化实验正在执行队列，请等待其结束或急停后再启动标定与验收。")
+            return False
+
+        drv = self._modbus.driver()
+        if drv is None:
+            QMessageBox.warning(self, "驱动未就绪", "Modbus 驱动实例为空，请重新连接 CMD 串口。")
+            return False
+
+        import _bench_suite as bs  # 按需延迟导入，降低软件冷启动开销
 
         pp_val = self._effective_pole_pairs()
         need_pp_groups = {"passive", "openloop", "calib", "torque", "closedloop"}
-        if pp_val <= 0 and any(g in need_pp_groups for g in groups):
+        need_pp_targets = {"passive_nvm", "o01_polarity", "o02_wiring", "o03_calib", "o03_o04_sym", "torque", "closedloop"}
+        needs_pp = (
+            any(g in need_pp_groups for g in groups)
+            or (pipeline_targets is not None and any(t in need_pp_targets for t in pipeline_targets))
+        )
+        if pp_val <= 0 and needs_pp:
             err_msg = "固件未提供电机极对数 p (0xFE16)，请先在顶部标红输入框手动填入极对数后再启动标定与验收。"
             self.lbl_stage_badge.setText(f"⚠ {err_msg}")
             self.sig_status.emit(f"⚠ {err_msg}")
@@ -695,8 +842,9 @@ class _BenchSuitePane(QWidget):
                 QMessageBox.warning(self, "缺少电机极对数参数", err_msg)
             self.ed_manual_pp.setFocus()
             self.ed_manual_pp.selectAll()
-            return
+            return False
 
+        trust_seed = self._trust_cache.export_bench_seed() if self._trust_cache is not None else {}
         args = bs.make_default_args(
             u_open=self.sp_u_open.value(),
             i_drag=self.sp_i_drag.value(),
@@ -706,6 +854,7 @@ class _BenchSuitePane(QWidget):
             pole_pairs=pp_val,
             spd_guard=self.sp_spd_guard.value(),
             iq_guard=self.sp_iq_guard.value(),
+            unsafe_skip_hw_gate=bool(trust_seed.get("hw_gate_bypassed", False)),
         )
 
         # 清空上轮 UI 状态
@@ -725,7 +874,7 @@ class _BenchSuitePane(QWidget):
         self.passive_bar.setVisible(False)
         self._update_summary_counts()
         self.lbl_live_status.setText("")
-        chain_txt = " -> ".join(groups)
+        chain_txt = title_override or (" -> ".join(pipeline_targets if pipeline_targets is not None else groups))
         self.lbl_stage_badge.setText(f"执行中: {chain_txt}")
         self._refresh_action_buttons()
 
@@ -747,6 +896,8 @@ class _BenchSuitePane(QWidget):
             try:
                 with ThreadStdoutRouter.capture(lambda s: self.sig_log.emit(s)):
                     runner = bs.BenchRunner(drv, None, args, ui=adapter, telem=self._telem)
+                    adapter.attach_runner(runner)
+                    runner.seed_from_trust(trust_seed)
                     ok_snap, msg_snap = runner.capture_snapshot()
                     if not ok_snap:
                         print(f"[FAIL] 入口快照失败: {msg_snap}")
@@ -762,7 +913,10 @@ class _BenchSuitePane(QWidget):
                                 print("[门禁] 验收期间已自动暂停板卡高速遥测 (0x0106=0)，结束后自动恢复。")
                         runner.print_identity_card()
                         try:
-                            runner.run_groups(groups)
+                            if pipeline_targets is not None:
+                                runner.run_pipeline_targets(pipeline_targets)
+                            else:
+                                runner.run_groups(groups)
                             runner.finalize_calibration()
                         except bc.UserQuitError:
                             print("\n[INFO] 用户中止，准备执行退出前安全收口...")
@@ -784,6 +938,7 @@ class _BenchSuitePane(QWidget):
 
         self._worker = threading.Thread(target=_worker, name="wb-bench-suite", daemon=True)
         self._worker.start()
+        return True
 
     # =========================================================================
     # UI 槽函数（运行于 Qt 主线程）
@@ -878,16 +1033,19 @@ class _BenchSuitePane(QWidget):
 
     def _on_live_status(self, text: str) -> None:
         self.lbl_live_status.setText(text)
+        self.sig_live_mirror.emit(text)
 
     def _on_calib_macros(self, macros_text: str) -> None:
         if not macros_text.strip():
             return
         self.txt_macros.setPlainText(macros_text.strip() + "\n")
         self.macro_pane.setVisible(True)
+        self.sig_macros_mirror.emit(macros_text.strip())
 
     def _on_passive_monitor(self, active: bool, hint: str) -> None:
         self.lbl_passive_hint.setText(hint)
         self.passive_bar.setVisible(active)
+        self.sig_passive_mirror.emit(bool(active), hint)
 
     def _on_passive_early_done(self) -> None:
         if self._adapter is not None:
@@ -902,13 +1060,15 @@ class _BenchSuitePane(QWidget):
     def _hide_gate_bar(self) -> None:
         self._clear_gate_buttons()
         self.gate_bar.setVisible(False)
+        self.sig_gate_mirror.emit(False, "", "", (), False)
 
     def _on_prompt_req(self, title: str, lines: list[Any], choices: list[Any], is_motion: bool) -> None:
         self._clear_gate_buttons()
         self._gate_is_motion = bool(is_motion)
         prefix = "⚠ [会启动电机发波]" if is_motion else "[人工确认 / 无发波]"
+        body = "\n".join(str(x) for x in lines)
         self.lbl_gate_title.setText(f"{prefix}  {title}")
-        self.lbl_gate_body.setText("\n".join(str(x) for x in lines))
+        self.lbl_gate_body.setText(body)
         self._style_gate_bar(self._gate_is_motion)
         self._refresh_fw_info_banner()
 
@@ -920,6 +1080,13 @@ class _BenchSuitePane(QWidget):
             self.gate_btn_row.insertWidget(self.gate_btn_row.count() - 1, btn)
             self._gate_buttons.append(btn)
         self.gate_bar.setVisible(True)
+        self.sig_gate_mirror.emit(
+            True,
+            str(title),
+            body,
+            tuple((str(k), str(l)) for k, l in choices),
+            self._gate_is_motion,
+        )
 
     def _on_gate_button_clicked(self, key: str) -> None:
         self._hide_gate_bar()
@@ -974,50 +1141,271 @@ class _BenchSuitePane(QWidget):
 
 
 # =============================================================================
-# Tab 4 顶层双子视图容器: BenchWidget (台架标定与验收 | 电机参数辨识)
+# Tab 4 顶层三子视图容器: BenchWidget (自适应向导 | 台架验收明细 | 电机参数辨识)
 # =============================================================================
 class BenchWidget(QWidget):
-    """Tab 4 统一宿主容器：拆分「台架标定与验收」与「电机参数辨识」两个子视图，共用安全门控与急停链路。"""
+    """Tab 4 统一宿主容器：以会话级 DeviceTrustCache 统筹 5 阶段自适应向导与两大详细引擎视图。"""
 
     sig_status = Signal(str)
     sig_finished = Signal(bool, str)
     sig_running_changed = Signal(bool)
+    sig_trust_changed = Signal()
 
     def __init__(
         self,
         modbus: ModbusService,
         telem: LiveTelemetryEngine | None = None,
         parent: QWidget | None = None,
+        *,
+        trust_cache: DeviceTrustCache | None = None,
     ) -> None:
         super().__init__(parent)
         self._modbus = modbus
         self._telem = telem
+        self.trust_cache = trust_cache if trust_cache is not None else DeviceTrustCache()
+        self._caps: SessionCapabilities = default_offline_capabilities()
+        self._pipeline_queue: list[str] = []
+        self._active_pipeline_step: str | None = None
+        self._active_gate_owner: str = ""  # "bench" | "ident" | ""
+        self._abort_pipeline_flag: bool = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(4)
 
         self.sub_tabs = QTabWidget()
-        self.suite_pane = _BenchSuitePane(modbus, telem, self)
+        self.pipeline_pane = CommissionPipelinePane(self)
+        self.suite_pane = _BenchSuitePane(modbus, telem, self, trust_cache=self.trust_cache)
         self.ident_pane = ParamIdentWidget(modbus, telem, self)
 
-        self.sub_tabs.addTab(self.suite_pane, "台架标定与验收")
-        self.sub_tabs.addTab(self.ident_pane, "电机参数辨识")
+        self.sub_tabs.addTab(self.pipeline_pane, "标定与验收向导")
+        self.sub_tabs.addTab(self.suite_pane, "验收用例与日志")
+        self.sub_tabs.addTab(self.ident_pane, "辨识曲线与对比")
         root.addWidget(self.sub_tabs, 1)
 
+        # 向导控制信号
+        self.pipeline_pane.sig_run_step.connect(self._on_pipeline_run_step)
+        self.pipeline_pane.sig_run_sequence.connect(self._on_pipeline_run_sequence)
+        self.pipeline_pane.sig_abort_requested.connect(lambda: self.abort_running("点击向导急停/中止按钮"))
+        self.pipeline_pane.sig_trust_hw_toggled.connect(self._on_trust_hw_toggled)
+        self.pipeline_pane.sig_reset_cache.connect(self._on_reset_trust_cache)
+        self.pipeline_pane.sig_open_detail_tab.connect(self._on_open_detail_tab)
+        self.pipeline_pane.sig_gate_answered.connect(self._on_pipeline_gate_answered)
+        self.pipeline_pane.sig_passive_done.connect(self.suite_pane.trigger_external_passive_done)
+        self.pipeline_pane.sig_status.connect(self.sig_status.emit)
+
+        # 子引擎状态、信任回灌与门控镜像信号
         self.suite_pane.sig_status.connect(self.sig_status.emit)
         self.ident_pane.sig_status.connect(self.sig_status.emit)
-        self.suite_pane.sig_finished.connect(self.sig_finished.emit)
-        self.ident_pane.sig_finished.connect(self.sig_finished.emit)
+        self.suite_pane.sig_finished.connect(self._on_suite_finished)
+        self.ident_pane.sig_finished.connect(self._on_ident_finished)
         self.suite_pane.sig_running_changed.connect(self._on_sub_running_changed)
         self.ident_pane.sig_running_changed.connect(self._on_sub_running_changed)
+        self.suite_pane.sig_case_trust_meta.connect(self._on_bench_case_trust_meta)
+        self.ident_pane.sig_ident_step_updated.connect(self._on_ident_step_updated)
+        self.ident_pane.sig_request_trust_hw.connect(lambda: self._on_trust_hw_toggled(True))
+        self.ident_pane.sig_jump_to_wizard.connect(lambda: self._on_open_detail_tab(0))
+
+        self.suite_pane.sig_gate_mirror.connect(self._on_suite_gate_mirror)
+        self.suite_pane.sig_passive_mirror.connect(self.pipeline_pane.set_passive_mirror)
+        self.suite_pane.sig_live_mirror.connect(self.pipeline_pane.set_live_status)
+        self.suite_pane.sig_macros_mirror.connect(self.pipeline_pane.show_calib_macros)
+        self.ident_pane.sig_gate_mirror.connect(self._on_ident_gate_mirror)
+        self.ident_pane.sig_live_mirror.connect(self.pipeline_pane.set_live_status)
+
+        self._refresh_pipeline_view()
+
+    # =========================================================================
+    # 生命周期与 DeviceTrustCache 同步入口（由 MainWindow 驱动）
+    # =========================================================================
+    def on_cmd_connected(self, ident: bc.SysIdentity) -> None:
+        ev, note = self.trust_cache.on_connected(ident, status_flags=None, od_epoch=ident.od_epoch)
+        rec = self.trust_cache.active_record
+        if rec is not None and rec.calib_macros_text:
+            self.pipeline_pane.show_calib_macros(rec.calib_macros_text)
+        else:
+            self.pipeline_pane.show_calib_macros("")
+        if ev in ("reflash_0u_to_1u", "reflash_same_sensor", "reflash_sensor_changed", "reboot_detected", "epoch_bumped"):
+            self.ident_pane.invalidate_closed_loop_state(note)
+        self._refresh_pipeline_view()
+
+    def on_cmd_disconnected(self) -> None:
+        self.trust_cache.on_disconnected()
+        self._refresh_pipeline_view()
+
+    def update_live_status_flags(self, status_flags: int) -> None:
+        if self.trust_cache.update_live_status_flags(status_flags):
+            self._refresh_pipeline_view()
+
+    def on_od_epoch_changed(self, new_epoch: int) -> None:
+        kind = self.trust_cache.on_od_epoch_changed(new_epoch)
+        if kind is not None:
+            self._refresh_pipeline_view()
+
+    def on_soft_reset(self) -> None:
+        self.trust_cache.on_soft_reset()
+        self._refresh_pipeline_view()
+
+    def _refresh_pipeline_view(self) -> None:
+        view = self._caps.pipeline if (self._caps.pipeline is not None) else self.trust_cache.resolve_pipeline(self._caps)
+        self.pipeline_pane.render_pipeline(
+            view,
+            active_step_id=self._active_pipeline_step,
+            busy=self.is_running() or bool(self._pipeline_queue),
+        )
+
+    # =========================================================================
+    # 自适应流水线单步 / 跨引擎一键顺序调度
+    # =========================================================================
+    def _on_trust_hw_toggled(self, checked: bool) -> None:
+        self.trust_cache.set_hw_trusted_override(checked)
+        self._refresh_pipeline_view()
+        self.sig_trust_changed.emit()
+
+    def _on_reset_trust_cache(self) -> None:
+        if self.is_running():
+            return
+        self.trust_cache.reset_active_board()
+        self.pipeline_pane.show_calib_macros("")
+        self.sig_status.emit("✓ 已重置当前板卡信任缓存至固件初始声明态")
+        self._refresh_pipeline_view()
+        self.sig_trust_changed.emit()
+
+    def _on_open_detail_tab(self, tab_idx: int) -> None:
+        if 0 <= tab_idx < self.sub_tabs.count() and self.sub_tabs.isTabEnabled(tab_idx):
+            self.sub_tabs.setCurrentIndex(tab_idx)
+
+    def _on_pipeline_run_step(self, step_id: str) -> None:
+        if self.is_running():
+            return
+        self._abort_pipeline_flag = False
+        self._pipeline_queue = [step_id]
+        self._dispatch_next_pipeline_step()
+
+    def _on_pipeline_run_sequence(self) -> None:
+        if self.is_running():
+            return
+        view = self.trust_cache.resolve_pipeline(self._caps)
+        if not view.recommended_queue:
+            self._refresh_pipeline_view()
+            return
+        self._abort_pipeline_flag = False
+        self._pipeline_queue = list(view.recommended_queue)
+        self._dispatch_next_pipeline_step()
+
+    def _dispatch_next_pipeline_step(self) -> None:
+        if self._abort_pipeline_flag or not self._pipeline_queue:
+            self._pipeline_queue.clear()
+            self._active_pipeline_step = None
+            self._refresh_pipeline_view()
+            return
+
+        view = self.trust_cache.resolve_pipeline(self._caps)
+        step_id = self._pipeline_queue.pop(0)
+        sv = view.step_by_id(step_id)
+        if sv is None or not sv.can_run:
+            reason = sv.reason_text if sv is not None else "未知步骤"
+            self._pipeline_queue.clear()
+            self._active_pipeline_step = None
+            self.pipeline_pane.set_live_status("")
+            self.sig_status.emit(f"⚠ 流水线暂停于 {step_id}: {reason}")
+            self._refresh_pipeline_view()
+            return
+
+        self._active_pipeline_step = step_id
+        self._refresh_pipeline_view()
+        if sv.engine == "bench":
+            started = self.suite_pane.start_pipeline_targets([sv.target_id], title=sv.title)
+        else:
+            started = self.ident_pane.run_pipeline_task(sv.target_id)
+        if not started:
+            self._pipeline_queue.clear()
+            self._active_pipeline_step = None
+            self._refresh_pipeline_view()
+
+    # =========================================================================
+    # 子引擎回灌与门控镜像
+    # =========================================================================
+    def _on_bench_case_trust_meta(self, res: Any, meta: Any) -> None:
+        if not isinstance(res, bc.CaseResult):
+            return
+        md = meta if isinstance(meta, dict) else {}
+        self.trust_cache.record_bench_case(
+            res,
+            probed_u_safe_pu=md.get("probed_u_safe_pu"),
+            open_curr_verified=md.get("open_curr_verified"),
+            dir_sign=md.get("dir_sign"),
+            measured_pole_ratio=md.get("measured_pole_ratio"),
+            calib_macros_text=str(md.get("calib_macros_text") or ""),
+        )
+        self._refresh_pipeline_view()
+        self.sig_trust_changed.emit()
+
+    def _on_ident_step_updated(self, step_id: str, ok: bool, summary: str, meta: Any) -> None:
+        md = meta if isinstance(meta, dict) else {}
+        self.trust_cache.record_ident_update(
+            step_id,
+            ok=ok,
+            summary=summary,
+            has_rs=md.get("has_rs"),
+            has_elec=md.get("has_elec"),
+            has_mech=md.get("has_mech"),
+            has_cl_verify=md.get("has_cl_verify"),
+        )
+        self._refresh_pipeline_view()
+        self.sig_trust_changed.emit()
+
+    def _on_suite_gate_mirror(self, active: bool, title: str, body: str, choices: Any, is_motion: bool) -> None:
+        self._active_gate_owner = "bench" if active else ""
+        self.pipeline_pane.set_gate_mirror(active, title, body, choices, is_motion=is_motion)
+
+    def _on_ident_gate_mirror(self, active: bool, title: str, body: str, choices: Any) -> None:
+        self._active_gate_owner = "ident" if active else ""
+        self.pipeline_pane.set_gate_mirror(active, title, body, choices, is_motion=True)
+
+    def _on_pipeline_gate_answered(self, key: str) -> None:
+        owner = self._active_gate_owner
+        self._active_gate_owner = ""
+        if owner == "bench":
+            self.suite_pane.resolve_external_gate(key)
+        elif owner == "ident":
+            self.ident_pane.resolve_external_gate(key)
+
+    def _on_suite_finished(self, all_ok: bool, summary: str) -> None:
+        was_step = self._active_pipeline_step
+        self._active_pipeline_step = None
+        self.pipeline_pane.set_live_status("")
+        if was_step is not None and all_ok and (not self._abort_pipeline_flag) and self._pipeline_queue:
+            self._refresh_pipeline_view()
+            QTimer.singleShot(80, self._dispatch_next_pipeline_step)
+            return
+        self._pipeline_queue.clear()
+        self._refresh_pipeline_view()
+        self.sig_finished.emit(all_ok, summary)
+
+    def _on_ident_finished(self, ok: bool, summary: str) -> None:
+        was_step = self._active_pipeline_step
+        self._active_pipeline_step = None
+        self.pipeline_pane.set_live_status("")
+        if was_step == "s4_cl_verify_compare" and ok:
+            self.ident_pane.run_compare_if_ready()
+        if was_step is not None and ok and (not self._abort_pipeline_flag) and self._pipeline_queue:
+            self._refresh_pipeline_view()
+            QTimer.singleShot(80, self._dispatch_next_pipeline_step)
+            return
+        self._pipeline_queue.clear()
+        self._refresh_pipeline_view()
+        self.sig_finished.emit(ok, summary)
 
     def _on_sub_running_changed(self, _active: bool) -> None:
         busy = self.is_running()
-        # 发波运行期间锁定另一非活跃子页签，避免并发争抢串口总线
-        active_idx = 0 if self.suite_pane.is_running() else (1 if self.ident_pane.is_running() else -1)
-        for idx in range(self.sub_tabs.count()):
-            self.sub_tabs.setTabEnabled(idx, (not busy) or (idx == active_idx))
+        # 运行期间保持「向导页 (0)」与当前运行引擎明细页可切换查看，仅禁用另一空闲引擎页防争抢总线
+        suite_busy = self.suite_pane.is_running()
+        ident_busy = self.ident_pane.is_running()
+        self.sub_tabs.setTabEnabled(0, True)
+        self.sub_tabs.setTabEnabled(1, (not busy) or suite_busy)
+        self.sub_tabs.setTabEnabled(2, (not busy) or ident_busy)
+        self._refresh_pipeline_view()
         self.sig_running_changed.emit(busy)
 
     def is_running(self) -> bool:
@@ -1026,6 +1414,9 @@ class BenchWidget(QWidget):
     def set_cmd_linked(self, linked: bool) -> None:
         self.suite_pane.set_cmd_linked(linked)
         self.ident_pane.set_cmd_linked(linked)
+        if not linked:
+            self.trust_cache.on_disconnected()
+        self._refresh_pipeline_view()
 
     def invalidate_closed_loop_state(self, reason: str) -> None:
         self.ident_pane.invalidate_closed_loop_state(reason)
@@ -1033,25 +1424,33 @@ class BenchWidget(QWidget):
     def apply_identity(self, ident: bc.SysIdentity | None) -> None:
         self.suite_pane.apply_identity(ident)
         self.ident_pane.apply_identity(ident)
+        self._refresh_pipeline_view()
 
     def set_iq_pull_lim_pu(self, iq_pull_lim_pu: float) -> None:
         self.ident_pane.set_iq_pull_lim_pu(iq_pull_lim_pu)
 
     def apply_capabilities(self, caps: SessionCapabilities) -> None:
-        if caps.identity is not None:
-            self.suite_pane.apply_identity(caps.identity)
+        self._caps = caps
+        self.suite_pane.apply_capabilities(caps)
         self.ident_pane.apply_capabilities(caps)
+        self._refresh_pipeline_view()
 
     def apply_theme(self, t: ThemeTokens) -> None:
+        self.pipeline_pane.apply_theme(t)
         self.suite_pane.apply_theme(t)
         self.ident_pane.apply_theme(t)
 
     def abort_running(self, reason: str = "用户触发急停/中止") -> None:
+        self._abort_pipeline_flag = True
+        self._pipeline_queue.clear()
         if self.suite_pane.is_running():
             self.suite_pane.abort_running(reason)
         if self.ident_pane.is_running():
             self.ident_pane.abort_running(reason)
+        self._refresh_pipeline_view()
 
     def wait_stop(self, timeout_ms: int = 2500) -> None:
+        self._abort_pipeline_flag = True
+        self._pipeline_queue.clear()
         self.suite_pane.wait_stop(timeout_ms)
         self.ident_pane.wait_stop(timeout_ms)

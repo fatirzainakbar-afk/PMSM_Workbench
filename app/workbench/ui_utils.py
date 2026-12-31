@@ -401,6 +401,25 @@ class DeviceBoundCombo(QComboBox):
             self.setCurrentIndex(fb_idx)
         self.blockSignals(False)
 
+    def set_items_with_policy(
+        self,
+        items: list[tuple[str, Any, bool, str]],
+        *,
+        fallback_data: Any = None,
+    ) -> None:
+        """按能力与门禁策略原子重建条目：每项为 (label, data, enabled, tooltip)，支持单项置灰锁定。"""
+        base_items = [(lbl, data) for lbl, data, _en, _tip in items]
+        self.set_items(base_items, fallback_data=fallback_data)
+        model = self.model()
+        for i, (_lbl, _data, enabled, tip) in enumerate(items):
+            if i >= self.count():
+                break
+            self.setItemData(i, tip, Qt.ItemDataRole.ToolTipRole)
+            if model is not None and hasattr(model, "item"):
+                it = model.item(i)
+                if it is not None:
+                    it.setEnabled(bool(enabled))
+
     def sync_confirmed(self, data: Any, *, force: bool = False) -> bool:
         """同步板卡权威确认值到界面（下拉菜单正展开或刚完成本地提交时跳过防抢焦/回弹）。"""
         if not force:

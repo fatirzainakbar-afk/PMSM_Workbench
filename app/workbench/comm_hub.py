@@ -233,6 +233,25 @@ class ModbusService:
                 return False, None, None, "未连接"
             return self._drv.read_regs(addr, count, retries=retries, probe_alive=probe_alive)
 
+    def _check_write_policy(self, addr: int, val32: int | None = None) -> tuple[bool, int | None, str]:
+        """L1 全局硬门禁（发帧前拦截）：急停、清故障与协议锁始终豁免。"""
+        caps = self._caps
+        if caps is None:
+            return True, None, ""
+        eng = caps.engine
+        if addr in (mt.REG_RUN_CMD, mt.REG_FAULT_CLR, mt.REG_LOCK_CTRL):
+            return True, None, ""
+        if addr == mt.REG_CTRL_MODE and val32 is not None:
+            if int(val32) in eng.blocked_ctrl_modes:
+                return False, 0x06, eng.blocked_ctrl_mode_reason or "当前状态禁止切入该控制模式"
+        if 0x0200 <= addr < 0xFE00 and eng.od_hash_mismatch:
+            return False, 0x04, "本地 od_profile.json 与固件 0xFE22 契约指纹不匹配，L1 已启用只读保护，禁止写入业务参数区"
+        if addr in (mt.REG_TELEM_GROUP, mt.REG_TELEM_DIV) and not eng.fw_has_data_telem:
+            return False, 0x02, "当前固件未声明高速遥测服务，未向总线发送遥测写指令"
+        if addr == mt.REG_STOP_MODE and not eng.fw_has_brake:
+            return False, 0x02, "当前固件未声明电子刹车能力，未向总线发送停机策略写指令"
+        return True, None, ""
+
     def write_u16(
         self,
         addr: int,
@@ -244,6 +263,9 @@ class ModbusService:
         with self._lock:
             if self._drv is None:
                 return False, None, "未连接"
+            ok_p, exc_p, msg_p = self._check_write_policy(addr, int(val16) & 0xFFFF)
+            if not ok_p:
+                return False, exc_p, msg_p
             return self._drv.write_u16(addr, val16, retries=retries, probe_alive=probe_alive)
 
     def write_u32(
@@ -257,6 +279,9 @@ class ModbusService:
         with self._lock:
             if self._drv is None:
                 return False, None, "未连接"
+            ok_p, exc_p, msg_p = self._check_write_policy(addr, int(val32) & 0xFFFFFFFF)
+            if not ok_p:
+                return False, exc_p, msg_p
             return self._drv.write_u32(addr, val32, retries=retries, probe_alive=probe_alive)
 
     def write_multi_u16(
@@ -270,6 +295,10 @@ class ModbusService:
         with self._lock:
             if self._drv is None:
                 return False, None, "未连接"
+            val0 = mt.regs_to_u32(values[0], values[1]) if len(values) >= 2 else (values[0] if values else None)
+            ok_p, exc_p, msg_p = self._check_write_policy(addr, val0)
+            if not ok_p:
+                return False, exc_p, msg_p
             return self._drv.write_multi(addr, values, retries=retries, probe_alive=probe_alive)
 
     def write_vectors(self, id_pu: float, iq_pu: float, ud_pu: float, uq_pu: float) -> tuple[bool, str]:

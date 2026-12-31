@@ -242,6 +242,7 @@ def _run_all_self_tests() -> int:
     import _param_ident as pi
     import _telem_proto as tp
     import _transport as tr
+    from workbench import capabilities, trust_cache
 
     rc = bd.run_offline_self_test()
     if rc != 0:
@@ -255,6 +256,8 @@ def _run_all_self_tests() -> int:
         print(f"[FAIL] 参数辨识引擎离线自检失败: {msg_pi}")
         return 1
     print(f"[PASS] 参数辨识引擎离线自检通过 ({msg_pi})")
+    print(trust_cache.run_self_test())
+    print(capabilities.run_self_test())
     return 0
 
 

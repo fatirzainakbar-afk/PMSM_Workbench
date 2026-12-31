@@ -743,12 +743,14 @@ class VirtualPMSMBoard:
         # 域 0 固定状态区 (0x0000..0x001E)
         if 0x0000 <= addr <= 0x001E:
             brake_on = self.state == 4 and self.stop_mode == 1 and self._has_brake()
+            align_abs = self.spec.key != "legacy" and self.spec.sensor_type in (mt.SENSOR_HALL, mt.SENSOR_ABS_RAW)
             flags = (
                 0x01
                 | (0x02 if self.state == 5 else 0)
                 | (0x04 if brake_on else 0)
                 | (0x08 if self.state in (4, 5) else 0)
                 | (0x80 if self.quiescent else 0)
+                | (0x400 if align_abs else 0)
             )
             z0_map: dict[int, int] = {
                 mt.REG_FAULT_CODE: self.fault_code,
