@@ -63,7 +63,7 @@ from workbench.ident_runner import (  # noqa: E402
 )
 from workbench.live_engine import LiveTelemetryEngine  # noqa: E402
 from workbench.theme import ThemeTokens, current_theme  # noqa: E402
-from workbench.ui_utils import FlowLayout, ManualNumberEdit, configure_wrap_table  # noqa: E402
+from workbench.ui_utils import FlowContainer, FlowLayout, ManualNumberEdit, configure_wrap_table  # noqa: E402
 
 # 固定展示的 8 项核心电机本体参数 + 2 项纯闭环动态测试槽位: (key, stage_label, name, symbol, si_unit)
 _PARAM_SLOTS: tuple[tuple[str, str, str, str, str], ...] = (
@@ -540,7 +540,8 @@ class ParamIdentWidget(QWidget):
         ulay.setContentsMargins(0, 0, 0, 0)
         ulay.setSpacing(4)
 
-        uhdr = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
+        uhdr_box = FlowContainer(margin=0, h_spacing=6, v_spacing=4)
+        uhdr = uhdr_box.flow
         uhdr.addWidget(QLabel("结果视图:"))
         self.btn_view_meas = QPushButton("📋 辨识与闭环实测 (10项)")
         self.btn_view_meas.setCheckable(True)
@@ -555,11 +556,11 @@ class ParamIdentWidget(QWidget):
         uhdr.addWidget(self.btn_view_cmp)
 
         self.lbl_cmp_hint = QLabel("完成 ①~③ 参数辨识与 ④ 闭环动态测试后，点击顶栏「⑤ 参数对比分析」显式生成对照报告")
-        self.lbl_cmp_hint.setWordWrap(True)
         uhdr.addWidget(self.lbl_cmp_hint)
-        ulay.addLayout(uhdr)
+        ulay.addWidget(uhdr_box)
 
         self.upper_stack = QStackedWidget()
+        self.upper_stack.setMinimumHeight(140)
 
         self.tbl_params = QTableWidget(len(_PARAM_SLOTS), 6)
         self.tbl_params.setHorizontalHeaderLabels(
@@ -568,7 +569,7 @@ class ParamIdentWidget(QWidget):
         self.tbl_params.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.tbl_params.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tbl_params.verticalHeader().setVisible(False)
-        self.tbl_params.setMinimumHeight(230)
+        self.tbl_params.setMinimumHeight(0)
         self.tbl_params.cellClicked.connect(self._on_param_row_clicked)
         self._params_tbl_adapter = configure_wrap_table(
             self.tbl_params,
@@ -592,7 +593,7 @@ class ParamIdentWidget(QWidget):
         self.tbl_compare.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.tbl_compare.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tbl_compare.verticalHeader().setVisible(False)
-        self.tbl_compare.setMinimumHeight(230)
+        self.tbl_compare.setMinimumHeight(0)
         self.tbl_compare.cellClicked.connect(self._on_compare_row_clicked)
         self._compare_tbl_adapter = configure_wrap_table(
             self.tbl_compare,

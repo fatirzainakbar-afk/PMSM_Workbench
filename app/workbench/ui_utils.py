@@ -29,6 +29,7 @@ from typing import Any, Callable, Iterator, Sequence
 from PySide6.QtCore import QEvent, QLocale, QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QFocusEvent, QFontMetrics, QInputMethodEvent, QKeyEvent, QResizeEvent
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
     QComboBox,
@@ -1122,7 +1123,13 @@ class FlowLayout(QLayout):
                 continue
             hint = item.sizeHint()
             if eff.width() > 0 and hint.width() > eff.width():
-                hint = QSize(eff.width(), hint.height())
+                w_clamped = eff.width()
+                h_clamped = item.heightForWidth(w_clamped) if item.hasHeightForWidth() else hint.height()
+                hint = QSize(w_clamped, max(hint.height(), h_clamped))
+            elif item.hasHeightForWidth() and eff.width() > 0:
+                avail_w = eff.right() - x + 1
+                if 0 < avail_w < hint.width() and line_h == 0:
+                    hint = QSize(avail_w, max(hint.height(), item.heightForWidth(avail_w)))
             next_x = x + hint.width() + self._h_space
             if (next_x - self._h_space) > eff.right() + 1 and line_h > 0:
                 _flush_row(y, line_h)
@@ -1294,6 +1301,10 @@ class ResponsiveTableAdapter(QObject):
         self._pending = False
 
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        vsb = table.verticalScrollBar()
+        if vsb is not None:
+            vsb.setSingleStep(18)
         table.setWordWrap(True)
         table.setTextElideMode(Qt.TextElideMode.ElideNone)
         hdr = table.horizontalHeader()
